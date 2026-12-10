@@ -528,7 +528,7 @@ export default function App() {
               </div>
             )}
 
-            {/* Larger, Clean Solid White Upload Box (No dotted lines, no extra text clutter) */}
+            {/* Larger, Clean Solid White Upload Box */}
             <div className="w-full max-w-xl mx-auto space-y-3.5">
               <div
                 onClick={openFilePicker}
@@ -547,7 +547,7 @@ export default function App() {
                 role="button"
                 tabIndex={0}
                 aria-label="Upload a photo to remove background"
-                className={`w-full rounded-3xl px-6 py-14 sm:px-12 sm:py-16 text-center shadow-md shadow-yellow-900/10 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-stone-950 ${
+                className={`w-full rounded-3xl px-6 py-12 sm:px-12 sm:py-14 text-center shadow-md shadow-yellow-900/10 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-stone-950 ${
                   isDragging ? 'bg-stone-100' : 'bg-white hover:bg-stone-50/90'
                 }`}
               >
@@ -558,37 +558,15 @@ export default function App() {
                 <div className="inline-flex items-center justify-center min-h-[48px] px-8 py-3 rounded-xl bg-stone-950 text-white text-base font-bold">
                   {requiresChannelJoin ? 'Unlock Unlimited Free' : 'Upload Photo'}
                 </div>
-              </div>
 
-              <div className="text-center space-y-1">
-                <div>
-                  <a
-                    href={TELEGRAM_CHANNEL_URL}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    onClick={(e) => {
-                      const tg = getTelegramWebApp();
-                      if (tg && typeof tg.openTelegramLink === 'function') {
-                        e.preventDefault();
-                        tg.openTelegramLink(TELEGRAM_CHANNEL_URL);
-                      }
-                    }}
-                    className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3 text-sm font-semibold text-stone-950 hover:text-stone-700 transition-colors"
-                  >
-                    <span>Join</span>
-                    <span className="underline underline-offset-4">
-                      {TELEGRAM_CHANNEL_NAME} ({TELEGRAM_CHANNEL_HANDLE})
-                    </span>
-                  </a>
-                </div>
-
-                <p className="text-xs sm:text-sm text-stone-900 leading-relaxed">
+                <p className="mt-5 text-xs sm:text-sm text-stone-600 leading-relaxed">
                   {AD_CONTACT.text}{' '}
                   <a
                     href={AD_CONTACT.url}
                     target="_blank"
                     rel="noopener noreferrer"
                     onClick={(e) => {
+                      e.stopPropagation();
                       const tg = getTelegramWebApp();
                       if (
                         tg &&
@@ -599,16 +577,62 @@ export default function App() {
                         tg.openTelegramLink(AD_CONTACT.url);
                       }
                     }}
-                    className="font-bold text-stone-950 underline underline-offset-4 hover:text-stone-700 transition-colors"
+                    className="font-semibold text-stone-950 underline underline-offset-4 hover:text-[#CA8A04] transition-colors"
                   >
                     {AD_CONTACT.linkLabel}
                   </a>
                 </p>
               </div>
+
+              <div className="text-center">
+                <a
+                  href={TELEGRAM_CHANNEL_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={(e) => {
+                    const tg = getTelegramWebApp();
+                    if (tg && typeof tg.openTelegramLink === 'function') {
+                      e.preventDefault();
+                      tg.openTelegramLink(TELEGRAM_CHANNEL_URL);
+                    }
+                  }}
+                  className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3 text-sm font-semibold text-stone-950 hover:text-stone-700 transition-colors"
+                >
+                  <span>Join</span>
+                  <span className="underline underline-offset-4">
+                    {TELEGRAM_CHANNEL_NAME} ({TELEGRAM_CHANNEL_HANDLE})
+                  </span>
+                </a>
+              </div>
             </div>
 
             {/* Auto-Scrolling Clickable Promotional Banners */}
-            <PromoBannerCarousel banners={PROMO_BANNERS} />
+            <div className="space-y-4">
+              <PromoBannerCarousel banners={PROMO_BANNERS} />
+
+              <p className="text-center text-xs sm:text-sm text-stone-900 leading-relaxed">
+                {AD_CONTACT.text}{' '}
+                <a
+                  href={AD_CONTACT.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={(e) => {
+                    const tg = getTelegramWebApp();
+                    if (
+                      tg &&
+                      typeof tg.openTelegramLink === 'function' &&
+                      /^https:\/\/t\.me\//i.test(AD_CONTACT.url)
+                    ) {
+                      e.preventDefault();
+                      tg.openTelegramLink(AD_CONTACT.url);
+                    }
+                  }}
+                  className="font-bold text-stone-950 underline underline-offset-4 hover:text-stone-700 transition-colors"
+                >
+                  {AD_CONTACT.linkLabel}
+                </a>
+              </p>
+            </div>
           </div>
         ) : (
           /* Active Cutout Studio */
@@ -774,8 +798,8 @@ export default function App() {
         )}
       </main>
 
-      {/* Clean Footer with Banner & Advertisement Contact */}
-      <SiteFooter brandName={SITE_BRAND_NAME} adContact={AD_CONTACT} />
+      {/* Minimal Footer */}
+      <SiteFooter brandName={SITE_BRAND_NAME} />
 
       {/* Mobile Sticky Action Bar when PNG cutout is ready */}
       {hasResult && (
