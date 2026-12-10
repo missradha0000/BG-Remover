@@ -1,0 +1,6 @@
+{
+  "name": "AI Background Remover",
+  "description": "बैकग्राउंड हटाएँ और एक क्लिक में हाई-क्वालिटी PNG सीधे अपनी Telegram चैट में पाएँ।",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,823 @@
+import { useCallback, useEffect, useRef, useState, type ChangeEvent, type DragEvent } from 'react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Download,
+  Loader2,
+  RotateCcw,
+  Send,
+  Upload,
+} from 'lucide-react';
+import { ChannelGateModal } from './components/ChannelGateModal';
+import { CompareCanvas } from './components/CompareCanvas';
+import { PromoBannerCarousel } from './components/PromoBannerCarousel';
+import { SiteFooter } from './components/SiteFooter';
+import {
+  AD_CONTACT,
+  PROMO_BANNERS,
+  SEND_TO_CHAT_ENDPOINT,
+  SITE_BRAND_NAME,
+} from './data/siteConfig';
+import {
+  FREE_IMAGE_LIMIT,
+  getTelegramWebApp,
+  isInsideTelegramContext,
+  loadUsageState,
+  saveUsageState,
+  TELEGRAM_CHANNEL_HANDLE,
+  TELEGRAM_CHANNEL_NAME,
+  TELEGRAM_CHANNEL_URL,
+  type BackdropId,
+  type CompareMode,
+  type ModelQuality,
+  type UsageState,
+} from './types/telegram';
+import {
+  buildCutoutFileName,
+  exportPngWithBackdrop,
+  formatFileSize,
+  MAX_BYTES,
+  runBackgroundRemoval,
+  validateEndpointUrl,
+} from './utils/imageProcessing';
+
+type BannerKind = 'info' | 'success' | 'error';
+
+interface FeedbackBanner {
+  kind: BannerKind;
+  text: string;
+}
+
+function BrandWordmark({ name }: { name: string }) {
+  const match = name.trim().match(/^(.*?)(\s+BG)$/i);
+  if (match && match[1]) {
+    return (
+      <>
+        <span className="text-stone-950">{match[1]}</span>{' '}
+        <span className="text-[#EAB308]">{match[2].trim()}</span>
+      </>
+    );
+  }
+  return <span className="text-stone-950">{name}</span>;
+}
+
+export default function App() {
+  const [usage, setUsage] = useState<UsageState>(() => loadUsageState());
+  const [serverBotConfigured, setServerBotConfigured] = useState<boolean | null>(null);
+  const [channelGateOpen, setChannelGateOpen] = useState(false);
+
+  const [sourceBlob, setSourceBlob] = useState<Blob | null>(null);
+  const [originalUrl, setOriginalUrl] = useState<string | null>(null);
+  const [resultUrl, setResultUrl] = useState<string | null>(null);
+  const [cutoutBlob, setCutoutBlob] = useState<Blob | null>(null);
+  const [dimensions, setDimensions] = useState<{ width: number; height: number } | null>(null);
+  const [elapsedSeconds, setElapsedSeconds] = useState<number | null>(null);
+
+  const [modelQuality, setModelQuality] = useState<ModelQuality>('isnet');
+  const [compareMode, setCompareMode] = useState<CompareMode>('side-by-side');
+  const [backdrop, setBackdrop] = useState<BackdropId>('transparent');
+
+  const [isDragging, setIsDragging] = useState(false);
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [progressPct, setProgressPct] = useState(0);
+  const [statusMessage, setStatusMessage] = useState('');
+
+  const [isSendingToChat, setIsSendingToChat] = useState(false);
+  const [sentToChat, setSentToChat] = useState(false);
+  const [banner, setBanner] = useState<FeedbackBanner | null>(null);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const jobIdRef = useRef(0);
+  const originalUrlRef = useRef<string | null>(null);
+  const resultUrlRef = useRef<string | null>(null);
+  const pendingActionRef = useRef<{ type: 'picker' } | { type: 'blob'; blob: Blob } | null>(null);
+
+  const requiresChannelJoin = !usage.unlimitedUnlocked && usage.usedCount >= FREE_IMAGE_LIMIT;
+
+  useEffect(() => {
+    const tg = getTelegramWebApp();
+    if (tg) {
+      tg.ready();
+      tg.expand();
+    }
+
+    let cancelled = false;
+    fetch('/api/telegram-status')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { configured?: boolean } | null) => {
+        if (!cancelled) {
+          setServerBotConfigured(Boolean(data?.configured));
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setServerBotConfigured(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    document.title = `${SITE_BRAND_NAME} — Background Remover`;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (originalUrlRef.current) URL.revokeObjectURL(originalUrlRef.current);
+      if (resultUrlRef.current) URL.revokeObjectURL(resultUrlRef.current);
+    };
+  }, []);
+
+  const replaceOriginalUrl = (nextUrl: string | null) => {
+    if (originalUrlRef.current) {
+      URL.revokeObjectURL(originalUrlRef.current);
+    }
+    originalUrlRef.current = nextUrl;
+    setOriginalUrl(nextUrl);
+  };
+
+  const replaceResultUrl = (nextUrl: string | null) => {
+    if (resultUrlRef.current) {
+      URL.revokeObjectURL(resultUrlRef.current);
+    }
+    resultUrlRef.current = nextUrl;
+    setResultUrl(nextUrl);
+  };
+
+  const processBlob = useCallback(async (file: Blob, quality: ModelQuality, countUsage = true) => {
+    if (file.type && !file.type.startsWith('image/')) {
+      setBanner({
+        kind: 'error',
+        text: 'Please choose a JPG, PNG, or WebP photo.',
+      });
+      return;
+    }
+    if (file.size > MAX_BYTES) {
+      setBanner({
+        kind: 'error',
+        text: 'File is larger than 12 MB. Please select a smaller image.',
+      });
+      return;
+    }
+
+    const currentJobId = ++jobIdRef.current;
+
+    setBanner(null);
+    setSentToChat(false);
+    setIsSendingToChat(false);
+    setCutoutBlob(null);
+    setElapsedSeconds(null);
+    setDimensions(null);
+    setSourceBlob(file);
+    replaceOriginalUrl(URL.createObjectURL(file));
+    replaceResultUrl(null);
+    setCompareMode('side-by-side');
+
+    setIsProcessing(true);
+    setProgressPct(10);
+    setStatusMessage('Preparing image...');
+
+    try {
+      const result = await runBackgroundRemoval(file, quality, (stage, pct) => {
+        if (jobIdRef.current !== currentJobId) return;
+        setProgressPct(pct);
+        if (stage === 'fetch') {
+          setStatusMessage(`Loading AI model (${pct}%)...`);
+        } else {
+          setStatusMessage(`Removing background (${pct}%)...`);
+        }
+      });
+
+      if (jobIdRef.current !== currentJobId) return;
+
+      setCutoutBlob(result.blob);
+      setDimensions({ width: result.width, height: result.height });
+      setElapsedSeconds(result.elapsedSeconds);
+      replaceResultUrl(URL.createObjectURL(result.blob));
+      setProgressPct(100);
+      setIsProcessing(false);
+
+      if (countUsage) {
+        setUsage((prev) => {
+          const next: UsageState = {
+            usedCount: prev.usedCount + 1,
+            unlimitedUnlocked: prev.unlimitedUnlocked,
+          };
+          saveUsageState(next);
+          return next;
+        });
+      }
+
+      setBanner({
+        kind: 'success',
+        text: 'High-quality PNG cutout is ready. Send to Telegram chat or download now.',
+      });
+    } catch (err) {
+      if (jobIdRef.current !== currentJobId) return;
+      setIsProcessing(false);
+      setProgressPct(0);
+      const msg = err instanceof Error && err.message ? err.message : 'Background removal failed.';
+      setBanner({
+        kind: 'error',
+        text: msg,
+      });
+    }
+  }, []);
+
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i];
+        if (item.type.startsWith('image/')) {
+          const pastedFile = item.getAsFile();
+          if (pastedFile) {
+            e.preventDefault();
+            if (requiresChannelJoin) {
+              pendingActionRef.current = { type: 'blob', blob: pastedFile };
+              setChannelGateOpen(true);
+            } else {
+              void processBlob(pastedFile, modelQuality, true);
+            }
+            break;
+          }
+        }
+      }
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, [modelQuality, processBlob, requiresChannelJoin]);
+
+  const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file) {
+      if (requiresChannelJoin) {
+        pendingActionRef.current = { type: 'blob', blob: file };
+        setChannelGateOpen(true);
+      } else {
+        void processBlob(file, modelQuality, true);
+      }
+    }
+    e.target.value = '';
+  };
+
+  const handleDrop = (e: DragEvent<HTMLElement>) => {
+    e.preventDefault();
+    setIsDragging(false);
+    const file = e.dataTransfer.files?.[0];
+    if (file) {
+      if (requiresChannelJoin) {
+        pendingActionRef.current = { type: 'blob', blob: file };
+        setChannelGateOpen(true);
+      } else {
+        void processBlob(file, modelQuality, true);
+      }
+    }
+  };
+
+  const handleQualityChange = (nextQuality: ModelQuality) => {
+    if (nextQuality === modelQuality) return;
+    setModelQuality(nextQuality);
+    if (sourceBlob && !isProcessing) {
+      void processBlob(sourceBlob, nextQuality, false);
+    }
+  };
+
+  const handleReset = () => {
+    jobIdRef.current += 1;
+    setIsProcessing(false);
+    setProgressPct(0);
+    setStatusMessage('');
+    setSourceBlob(null);
+    setCutoutBlob(null);
+    setDimensions(null);
+    setElapsedSeconds(null);
+    setSentToChat(false);
+    setIsSendingToChat(false);
+    setBanner(null);
+    setBackdrop('transparent');
+    replaceOriginalUrl(null);
+    replaceResultUrl(null);
+  };
+
+  const handleDownloadPng = async () => {
+    if (!cutoutBlob) return;
+    try {
+      const exportBlob = await exportPngWithBackdrop(cutoutBlob, backdrop);
+      const downloadUrl = URL.createObjectURL(exportBlob);
+      const link = document.createElement('a');
+      link.href = downloadUrl;
+      link.download = buildCutoutFileName(SITE_BRAND_NAME, backdrop);
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 1500);
+    } catch (err) {
+      setBanner({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'PNG download failed.',
+      });
+    }
+  };
+
+  const handleSendToChat = async () => {
+    if (!cutoutBlob || isSendingToChat) return;
+
+    setIsSendingToChat(true);
+    setBanner({
+      kind: 'info',
+      text: 'Sending PNG to your Telegram chat...',
+    });
+
+    try {
+      const tg = getTelegramWebApp();
+      const exportBlob = await exportPngWithBackdrop(cutoutBlob, backdrop);
+      const fileName = buildCutoutFileName(SITE_BRAND_NAME, backdrop);
+      const initData = tg?.initData ?? '';
+      const userId = tg?.initDataUnsafe?.user?.id ?? null;
+
+      if (SEND_TO_CHAT_ENDPOINT.trim()) {
+        const validation = validateEndpointUrl(SEND_TO_CHAT_ENDPOINT);
+        if (!validation.valid) {
+          throw new Error(validation.reason ?? 'Bot delivery endpoint is invalid.');
+        }
+        const formData = new FormData();
+        formData.append('initData', initData);
+        if (userId) formData.append('userId', String(userId));
+        formData.append('brandName', SITE_BRAND_NAME);
+        formData.append('document', exportBlob, fileName);
+
+        const res = await fetch(SEND_TO_CHAT_ENDPOINT, {
+          method: 'POST',
+          body: formData,
+        });
+
+        if (!res.ok) {
+          throw new Error('Could not send PNG to Telegram chat.');
+        }
+
+        setSentToChat(true);
+        setBanner({
+          kind: 'success',
+          text: 'PNG file sent to your Telegram chat!',
+        });
+        if (tg && typeof tg.close === 'function' && isInsideTelegramContext(tg)) {
+          window.setTimeout(() => tg.close?.(), 900);
+        }
+        return;
+      }
+
+      if (initData && serverBotConfigured) {
+        const formData = new FormData();
+        formData.append('initData', initData);
+        formData.append('brandName', SITE_BRAND_NAME);
+        formData.append('document', exportBlob, fileName);
+
+        const res = await fetch('/api/send-png', {
+          method: 'POST',
+          body: formData,
+        });
+
+        const payload = (await res.json().catch(() => null)) as
+          | { ok?: boolean; error?: string }
+          | null;
+
+        if (res.ok && payload?.ok) {
+          setSentToChat(true);
+          setBanner({
+            kind: 'success',
+            text: 'PNG file sent to your Telegram chat!',
+          });
+          if (tg && typeof tg.close === 'function') {
+            window.setTimeout(() => tg.close?.(), 900);
+          }
+          return;
+        }
+
+        throw new Error(payload?.error || 'Could not send PNG to Telegram chat.');
+      }
+
+      if (tg && typeof tg.sendData === 'function' && isInsideTelegramContext(tg)) {
+        tg.sendData(
+          JSON.stringify({
+            action: 'request_png_delivery',
+            brand: SITE_BRAND_NAME,
+            fileName,
+            sizeBytes: exportBlob.size,
+            userId,
+          })
+        );
+        setSentToChat(true);
+        setBanner({
+          kind: 'success',
+          text: 'Delivery request sent to your bot. Check your Telegram chat!',
+        });
+        return;
+      }
+
+      setBanner({
+        kind: 'info',
+        text: 'Open this page inside your Telegram bot to send directly to chat, or tap Download below.',
+      });
+    } catch (err) {
+      setBanner({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Could not send PNG to Telegram chat.',
+      });
+    } finally {
+      setIsSendingToChat(false);
+    }
+  };
+
+  const openFilePicker = () => {
+    if (requiresChannelJoin) {
+      pendingActionRef.current = { type: 'picker' };
+      setChannelGateOpen(true);
+      return;
+    }
+    fileInputRef.current?.click();
+  };
+
+  const handleChannelUnlocked = () => {
+    const nextUsage: UsageState = {
+      usedCount: usage.usedCount,
+      unlimitedUnlocked: true,
+    };
+    setUsage(nextUsage);
+    saveUsageState(nextUsage);
+    setChannelGateOpen(false);
+    setBanner({
+      kind: 'success',
+      text: `Unlimited free cutouts unlocked! Thanks for joining ${TELEGRAM_CHANNEL_NAME}.`,
+    });
+
+    const pending = pendingActionRef.current;
+    pendingActionRef.current = null;
+    if (!pending) return;
+
+    if (pending.type === 'picker') {
+      window.setTimeout(() => fileInputRef.current?.click(), 100);
+    } else if (pending.type === 'blob') {
+      void processBlob(pending.blob, modelQuality, true);
+    }
+  };
+
+  const hasResult = Boolean(cutoutBlob && resultUrl && !isProcessing);
+
+  return (
+    <div className="min-h-screen bg-[#FDE047] text-[#1C1917] flex flex-col">
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="image/png, image/jpeg, image/webp"
+        onChange={handleFileChange}
+        className="hidden"
+        aria-label="Upload a photo"
+      />
+
+      {/* Minimal White Top Bar */}
+      <header className="lg:sticky lg:top-0 z-30 bg-white border-b border-stone-900/10">
+        <div className="max-w-5xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-center sm:justify-start">
+          <a
+            href="#studio"
+            onClick={(e) => {
+              if (originalUrl) {
+                e.preventDefault();
+                handleReset();
+              }
+            }}
+            className="text-lg sm:text-xl font-extrabold tracking-tight whitespace-nowrap shrink-0"
+          >
+            <BrandWordmark name={SITE_BRAND_NAME} />
+          </a>
+        </div>
+      </header>
+
+      {/* Main Yellow Home Canvas */}
+      <main
+        id="studio"
+        className={`flex-1 w-full max-w-5xl mx-auto px-4 sm:px-6 pt-8 sm:pt-12 flex flex-col justify-center ${
+          hasResult ? 'pb-28 lg:pb-12' : 'pb-12'
+        }`}
+      >
+        {!originalUrl ? (
+          <div className="w-full space-y-10 sm:space-y-12">
+            {/* Hero Title & Subtitle */}
+            <div className="text-center max-w-xl mx-auto space-y-2.5">
+              <h1 className="text-3xl sm:text-4xl font-extrabold tracking-tight text-stone-950 leading-tight [text-wrap:balance]">
+                Remove Image Background
+              </h1>
+              <p className="text-sm sm:text-base text-stone-800">
+                Fast, crisp transparent PNG cutouts—right in your browser or Telegram chat.
+              </p>
+            </div>
+
+            {banner && (
+              <div
+                role={banner.kind === 'error' ? 'alert' : 'status'}
+                className="max-w-xl mx-auto rounded-xl px-4 py-3 bg-white border border-stone-900/15 text-xs sm:text-sm font-medium text-stone-900 flex items-start gap-2.5 shadow-xs"
+              >
+                {banner.kind === 'success' ? (
+                  <CheckCircle2 className="w-4 h-4 text-[#15803D] shrink-0 mt-0.5" aria-hidden="true" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
+                )}
+                <span>{banner.text}</span>
+              </div>
+            )}
+
+            {/* Larger, Clean Solid White Upload Box (No dotted lines, no extra text clutter) */}
+            <div className="w-full max-w-xl mx-auto space-y-3.5">
+              <div
+                onClick={openFilePicker}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    openFilePicker();
+                  }
+                }}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setIsDragging(true);
+                }}
+                onDragLeave={() => setIsDragging(false)}
+                onDrop={handleDrop}
+                role="button"
+                tabIndex={0}
+                aria-label="Upload a photo to remove background"
+                className={`w-full rounded-3xl px-6 py-14 sm:px-12 sm:py-16 text-center shadow-md shadow-yellow-900/10 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-stone-950 ${
+                  isDragging ? 'bg-stone-100' : 'bg-white hover:bg-stone-50/90'
+                }`}
+              >
+                <div className="w-14 h-14 rounded-2xl bg-[#FEF08A] text-stone-950 flex items-center justify-center mx-auto mb-5">
+                  <Upload className="w-6 h-6" aria-hidden="true" />
+                </div>
+
+                <div className="inline-flex items-center justify-center min-h-[48px] px-8 py-3 rounded-xl bg-stone-950 text-white text-base font-bold">
+                  {requiresChannelJoin ? 'Unlock Unlimited Free' : 'Upload Photo'}
+                </div>
+              </div>
+
+              <div className="text-center space-y-1">
+                <div>
+                  <a
+                    href={TELEGRAM_CHANNEL_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={(e) => {
+                      const tg = getTelegramWebApp();
+                      if (tg && typeof tg.openTelegramLink === 'function') {
+                        e.preventDefault();
+                        tg.openTelegramLink(TELEGRAM_CHANNEL_URL);
+                      }
+                    }}
+                    className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3 text-sm font-semibold text-stone-950 hover:text-stone-700 transition-colors"
+                  >
+                    <span>Join</span>
+                    <span className="underline underline-offset-4">
+                      {TELEGRAM_CHANNEL_NAME} ({TELEGRAM_CHANNEL_HANDLE})
+                    </span>
+                  </a>
+                </div>
+
+                <p className="text-xs sm:text-sm text-stone-900 leading-relaxed">
+                  {AD_CONTACT.text}{' '}
+                  <a
+                    href={AD_CONTACT.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={(e) => {
+                      const tg = getTelegramWebApp();
+                      if (
+                        tg &&
+                        typeof tg.openTelegramLink === 'function' &&
+                        /^https:\/\/t\.me\//i.test(AD_CONTACT.url)
+                      ) {
+                        e.preventDefault();
+                        tg.openTelegramLink(AD_CONTACT.url);
+                      }
+                    }}
+                    className="font-bold text-stone-950 underline underline-offset-4 hover:text-stone-700 transition-colors"
+                  >
+                    {AD_CONTACT.linkLabel}
+                  </a>
+                </p>
+              </div>
+            </div>
+
+            {/* Auto-Scrolling Clickable Promotional Banners */}
+            <PromoBannerCarousel banners={PROMO_BANNERS} />
+          </div>
+        ) : (
+          /* Active Cutout Studio */
+          <div className="w-full space-y-5">
+            {banner && (
+              <div
+                role={banner.kind === 'error' ? 'alert' : 'status'}
+                aria-live="polite"
+                className={`rounded-xl px-4 py-3 bg-white border text-sm font-medium flex items-start gap-2.5 shadow-xs ${
+                  banner.kind === 'error'
+                    ? 'border-red-300 text-red-900'
+                    : banner.kind === 'success'
+                      ? 'border-emerald-300 text-emerald-950'
+                      : 'border-stone-900/15 text-stone-900'
+                }`}
+              >
+                {banner.kind === 'error' ? (
+                  <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
+                ) : banner.kind === 'success' ? (
+                  <CheckCircle2
+                    className="w-4 h-4 text-[#15803D] shrink-0 mt-0.5"
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <Loader2
+                    className="w-4 h-4 text-stone-700 shrink-0 mt-0.5 animate-spin"
+                    aria-hidden="true"
+                  />
+                )}
+                <span>{banner.text}</span>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+              <div className="lg:col-span-8">
+                <CompareCanvas
+                  key={originalUrl}
+                  originalUrl={originalUrl}
+                  resultUrl={resultUrl}
+                  isProcessing={isProcessing}
+                  statusMessage={statusMessage}
+                  progressPct={progressPct}
+                  elapsedSeconds={elapsedSeconds}
+                  compareMode={compareMode}
+                  onCompareModeChange={setCompareMode}
+                  backdrop={backdrop}
+                  onBackdropChange={setBackdrop}
+                />
+              </div>
+
+              <aside className="lg:col-span-4 bg-white border border-stone-900/10 rounded-2xl p-5 shadow-xs space-y-5">
+                <div>
+                  <span className="block text-xs font-semibold text-stone-500 mb-2">
+                    Cutout Quality
+                  </span>
+                  <div
+                    className="grid grid-cols-2 gap-1.5 p-1 bg-stone-100 rounded-xl"
+                    role="radiogroup"
+                    aria-label="Cutout quality"
+                  >
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={modelQuality === 'isnet'}
+                      disabled={isProcessing}
+                      onClick={() => handleQualityChange('isnet')}
+                      className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer disabled:opacity-60 ${
+                        modelQuality === 'isnet'
+                          ? 'bg-white text-stone-950 shadow-xs'
+                          : 'text-stone-600 hover:text-stone-950'
+                      }`}
+                    >
+                      High Detail
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={modelQuality === 'isnet_fp16'}
+                      disabled={isProcessing}
+                      onClick={() => handleQualityChange('isnet_fp16')}
+                      className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer disabled:opacity-60 ${
+                        modelQuality === 'isnet_fp16'
+                          ? 'bg-white text-stone-950 shadow-xs'
+                          : 'text-stone-600 hover:text-stone-950'
+                      }`}
+                    >
+                      Fast
+                    </button>
+                  </div>
+                </div>
+
+                <dl className="pt-4 border-t border-stone-200/80 space-y-2 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <dt className="text-stone-500">Resolution</dt>
+                    <dd className="font-mono tabular-nums font-medium text-stone-900">
+                      {dimensions ? `${dimensions.width} × ${dimensions.height} px` : '—'}
+                    </dd>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <dt className="text-stone-500">PNG Size</dt>
+                    <dd className="font-mono tabular-nums font-medium text-stone-900">
+                      {cutoutBlob ? formatFileSize(cutoutBlob.size) : '—'}
+                    </dd>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <dt className="text-stone-500">Time</dt>
+                    <dd className="font-mono tabular-nums font-medium text-stone-900">
+                      {elapsedSeconds !== null ? `${elapsedSeconds.toFixed(1)}s` : '—'}
+                    </dd>
+                  </div>
+                </dl>
+
+                <div className="pt-4 border-t border-stone-200/80 space-y-2.5">
+                  <button
+                    type="button"
+                    disabled={!hasResult || isSendingToChat}
+                    onClick={handleSendToChat}
+                    className="w-full min-h-[48px] px-4 py-3 rounded-xl bg-[#15803D] hover:bg-[#166534] text-white text-sm font-bold inline-flex items-center justify-center gap-2 whitespace-nowrap transition-colors active:scale-[0.99] disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    {isSendingToChat ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin shrink-0" aria-hidden="true" />
+                        Sending...
+                      </>
+                    ) : sentToChat ? (
+                      <>
+                        <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                        Sent to Chat
+                      </>
+                    ) : (
+                      <>
+                        <Send className="w-4 h-4 shrink-0" aria-hidden="true" />
+                        Send PNG to Chat
+                      </>
+                    )}
+                  </button>
+
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <button
+                      type="button"
+                      disabled={!hasResult}
+                      onClick={handleDownloadPng}
+                      className="min-h-[44px] px-3 py-2 rounded-xl bg-stone-950 hover:bg-stone-800 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      Download
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={!originalUrl && !isProcessing}
+                      onClick={handleReset}
+                      className="min-h-[44px] px-3 py-2 rounded-xl bg-stone-100 hover:bg-stone-200 text-stone-900 text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      New Photo
+                    </button>
+                  </div>
+                </div>
+              </aside>
+            </div>
+          </div>
+        )}
+      </main>
+
+      {/* Clean Footer with Banner & Advertisement Contact */}
+      <SiteFooter brandName={SITE_BRAND_NAME} adContact={AD_CONTACT} />
+
+      {/* Mobile Sticky Action Bar when PNG cutout is ready */}
+      {hasResult && (
+        <div className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-stone-200 px-4 pt-2.5 pb-safe">
+          <div className="flex items-center gap-2.5 max-w-md mx-auto">
+            <button
+              type="button"
+              disabled={isSendingToChat}
+              onClick={handleSendToChat}
+              className="flex-1 min-h-[48px] px-4 py-2.5 rounded-xl bg-[#15803D] hover:bg-[#166534] text-white text-sm font-bold inline-flex items-center justify-center gap-2 whitespace-nowrap active:scale-[0.98] transition-transform disabled:opacity-60 cursor-pointer"
+            >
+              {isSendingToChat ? (
+                <Loader2 className="w-4 h-4 animate-spin shrink-0" aria-hidden="true" />
+              ) : sentToChat ? (
+                <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+              ) : (
+                <Send className="w-4 h-4 shrink-0" aria-hidden="true" />
+              )}
+              <span>{sentToChat ? 'Sent to Chat' : 'Send PNG to Chat'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleDownloadPng}
+              aria-label="Download PNG"
+              className="min-h-[48px] min-w-[48px] px-3 rounded-xl bg-stone-950 text-white inline-flex items-center justify-center active:scale-[0.98] transition-transform cursor-pointer"
+            >
+              <Download className="w-5 h-5" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      <ChannelGateModal
+        key={channelGateOpen ? 'gate-open' : 'gate-closed'}
+        open={channelGateOpen}
+        onClose={() => {
+          pendingActionRef.current = null;
+          setChannelGateOpen(false);
+        }}
+        onUnlocked={handleChannelUnlocked}
+        serverBotConfigured={serverBotConfigured}
+      />
+    </div>
+  );
+}
