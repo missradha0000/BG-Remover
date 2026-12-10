@@ -34,7 +34,7 @@ export const SEND_TO_CHAT_ENDPOINT = '';
 export const PROMO_BANNERS: ReadonlyArray<PromoBanner> = [
   {
     id: 'emotch-tech-deals',
-    image: '/src/assets/images/banner_tech_deals_1796895744607.jpg',
+    image: './src/assets/images/banner_tech_deals_1796895744607.jpg',
     link: 'https://t.me/emotch',
     alt: 'Emotch Deals — Daily Tech & Audio Picks',
     title: 'Emotch Deals',
@@ -42,7 +42,7 @@ export const PROMO_BANNERS: ReadonlyArray<PromoBanner> = [
   },
   {
     id: 'emotch-gadget-offers',
-    image: '/src/assets/images/banner_gadget_drop_1796895746602.jpg',
+    image: './src/assets/images/banner_gadget_drop_1796895746602.jpg',
     link: 'https://t.me/emotch',
     alt: 'Top Gadget & Accessory Offers on Emotch Deals',
     title: 'Top Gadget Drops',
@@ -50,7 +50,7 @@ export const PROMO_BANNERS: ReadonlyArray<PromoBanner> = [
   },
   {
     id: 'emotch-lifestyle-picks',
-    image: '/src/assets/images/banner_lifestyle_picks_1796895744577.jpg',
+    image: './src/assets/images/banner_lifestyle_picks_1796895744577.jpg',
     link: 'https://t.me/emotch',
     alt: 'Everyday Lifestyle Finds on Emotch Deals',
     title: 'Everyday Essentials',
