@@ -21,11 +21,30 @@ export interface AdContactConfig {
 export const SITE_BRAND_NAME = 'Tveezal BG';
 
 /**
+ * Deployed Cloudflare Worker URL handling Telegram bot webhooks,
+ * verified @emotch channel checks, and direct PNG chat delivery.
+ */
+export const CLOUDFLARE_WORKER_URL = 'https://bg-remover.missradha0000.workers.dev';
+
+/**
  * Optional custom Telegram bot endpoint (HTTPS) that receives FormData
  * (initData, userId, brandName, document) and sends the PNG via Telegram sendDocument.
- * Leave empty ("") to use the built-in /api/send-png route or Telegram WebApp sendData.
+ * Leave empty ("") to use the configured Cloudflare Worker / local backend route.
  */
 export const SEND_TO_CHAT_ENDPOINT = '';
+
+export function getApiBaseUrl(): string {
+  if (typeof window === 'undefined') return '';
+  const host = window.location.hostname;
+  if (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host.endsWith('.run.app')
+  ) {
+    return '';
+  }
+  return CLOUDFLARE_WORKER_URL.replace(/\/+$/, '');
+}
 
 /**
  * Edit, add, or reorder promotional banners below.

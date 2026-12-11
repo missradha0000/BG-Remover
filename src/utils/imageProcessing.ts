@@ -1,8 +1,52 @@
-import { removeBackground } from '@imgly/background-removal';
+import { preload, removeBackground } from '@imgly/background-removal';
 import type { BackdropId, ModelQuality } from '../types/telegram';
+import { installPersistentModelCache } from './modelAssetCache';
 
 export const MAX_BYTES = 12 * 1024 * 1024;
 export const MAX_DIMENSION = 2048;
+
+const warmedModels = new Set<ModelQuality>();
+const warmupPromises = new Map<ModelQuality, Promise<void>>();
+
+function buildBaseConfig(model: ModelQuality) {
+  return {
+    model,
+    output: {
+      format: 'image/png' as const,
+      quality: 1.0,
+    },
+  };
+}
+
+/**
+ * Warms up and caches the ONNX inference session + model assets once per quality level.
+ * Reuses the memoized in-memory session across images and persistent Cache Storage/IndexedDB
+ * across Telegram WebView re-opens.
+ */
+export function warmUpBackgroundRemovalModel(model: ModelQuality): Promise<void> {
+  installPersistentModelCache();
+
+  if (warmedModels.has(model)) {
+    return Promise.resolve();
+  }
+
+  const existing = warmupPromises.get(model);
+  if (existing) return existing;
+
+  const task = preload(buildBaseConfig(model))
+    .then(() => {
+      warmedModels.add(model);
+    })
+    .catch(() => {
+      warmedModels.delete(model);
+    })
+    .finally(() => {
+      warmupPromises.delete(model);
+    });
+
+  warmupPromises.set(model, task);
+  return task;
+}
 
 export interface PreparedImage {
   blob: Blob;
@@ -117,22 +161,39 @@ export async function runBackgroundRemoval(
   model: ModelQuality,
   onProgress: (stage: 'fetch' | 'compute', pct: number) => void
 ): Promise<CutoutResult> {
+  installPersistentModelCache();
+
   const t0 = performance.now();
   const prepared = await prepareHighDetailImage(sourceBlob);
 
-  const outputBlob = await removeBackground(prepared.blob, {
-    model,
-    output: {
-      format: 'image/png',
-      quality: 1.0,
-    },
-    progress: (key: string, current: number, total: number) => {
-      if (total > 0) {
-        const pct = Math.min(100, Math.max(0, Math.round((current / total) * 100)));
-        onProgress(key.includes('fetch') ? 'fetch' : 'compute', pct);
-      }
-    },
-  });
+  // If a background warmup for this model is already in flight, await it to avoid duplicate work
+  const inFlightWarmup = warmupPromises.get(model);
+  if (inFlightWarmup) {
+    await inFlightWarmup;
+  }
+
+  const baseConfig = buildBaseConfig(model);
+  const runOnce = () =>
+    removeBackground(prepared.blob, {
+      ...baseConfig,
+      progress: (key: string, current: number, total: number) => {
+        if (total > 0) {
+          const pct = Math.min(100, Math.max(0, Math.round((current / total) * 100)));
+          onProgress(key.includes('fetch') ? 'fetch' : 'compute', pct);
+        }
+      },
+    });
+
+  let outputBlob: Blob;
+  try {
+    outputBlob = await runOnce();
+    warmedModels.add(model);
+  } catch {
+    // Recover cleanly if WebView cleared storage or evicted runtime buffers
+    warmedModels.delete(model);
+    outputBlob = await runOnce();
+    warmedModels.add(model);
+  }
 
   const elapsedSeconds = Number(((performance.now() - t0) / 1000).toFixed(1));
   return {

@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { CheckCircle2, ExternalLink, Loader2, Lock, X } from 'lucide-react';
+import { getApiBaseUrl } from '../data/siteConfig';
 import {
   FREE_IMAGE_LIMIT,
   getTelegramWebApp,
@@ -51,7 +52,7 @@ export function ChannelGateModal({
     setVerifying(true);
     try {
       if (hasTelegramInitData && serverBotConfigured) {
-        const res = await fetch('/api/verify-channel', {
+        const res = await fetch(`${getApiBaseUrl()}/api/verify-channel`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ initData: tg?.initData ?? '' }),

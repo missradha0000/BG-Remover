@@ -14,6 +14,7 @@ import { PromoBannerCarousel } from './components/PromoBannerCarousel';
 import { SiteFooter } from './components/SiteFooter';
 import {
   AD_CONTACT,
+  getApiBaseUrl,
   PROMO_BANNERS,
   SEND_TO_CHAT_ENDPOINT,
   SITE_BRAND_NAME,
@@ -39,7 +40,9 @@ import {
   MAX_BYTES,
   runBackgroundRemoval,
   validateEndpointUrl,
+  warmUpBackgroundRemovalModel,
 } from './utils/imageProcessing';
+import { installPersistentModelCache } from './utils/modelAssetCache';
 
 type BannerKind = 'info' | 'success' | 'error';
 
@@ -95,14 +98,21 @@ export default function App() {
   const requiresChannelJoin = !usage.unlimitedUnlocked && usage.usedCount >= FREE_IMAGE_LIMIT;
 
   useEffect(() => {
+    installPersistentModelCache();
+
     const tg = getTelegramWebApp();
     if (tg) {
       tg.ready();
       tg.expand();
     }
 
+    // Quietly warm up cached model/session after initial paint so first cutout is fast
+    const idleTimer = window.setTimeout(() => {
+      void warmUpBackgroundRemovalModel('isnet');
+    }, 600);
+
     let cancelled = false;
-    fetch('/api/telegram-status')
+    fetch(`${getApiBaseUrl()}/api/telegram-status`)
       .then((res) => (res.ok ? res.json() : null))
       .then((data: { configured?: boolean } | null) => {
         if (!cancelled) {
@@ -115,6 +125,7 @@ export default function App() {
 
     return () => {
       cancelled = true;
+      window.clearTimeout(idleTimer);
     };
   }, []);
 
@@ -375,7 +386,7 @@ export default function App() {
         formData.append('brandName', SITE_BRAND_NAME);
         formData.append('document', exportBlob, fileName);
 
-        const res = await fetch('/api/send-png', {
+        const res = await fetch(`${getApiBaseUrl()}/api/send-png`, {
           method: 'POST',
           body: formData,
         });
