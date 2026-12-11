@@ -1,20 +1,35 @@
 import { preload, removeBackground } from '@imgly/background-removal';
 import type { BackdropId, ModelQuality } from '../types/telegram';
-import { installPersistentModelCache } from './modelAssetCache';
+import { clearPersistentModelCache, installPersistentModelCache } from './modelAssetCache';
 
 export const MAX_BYTES = 12 * 1024 * 1024;
 export const MAX_DIMENSION = 2048;
 
+type ProgressHandler = (stage: 'fetch' | 'compute', pct: number) => void;
+
 const warmedModels = new Set<ModelQuality>();
 const warmupPromises = new Map<ModelQuality, Promise<void>>();
+const modelCacheMode = new Map<ModelQuality, RequestCache>();
+let activeProgressHandler: ProgressHandler | null = null;
 
-function buildBaseConfig(model: ModelQuality) {
+function dispatchProgress(key: string, current: number, total: number): void {
+  if (!activeProgressHandler || total <= 0) return;
+  const pct = Math.min(100, Math.max(0, Math.round((current / total) * 100)));
+  activeProgressHandler(key.includes('fetch') ? 'fetch' : 'compute', pct);
+}
+
+function buildBaseConfig(model: ModelQuality, cacheMode?: RequestCache) {
+  const effectiveCache = cacheMode ?? modelCacheMode.get(model) ?? 'force-cache';
   return {
     model,
+    fetchArgs: {
+      cache: effectiveCache,
+    },
     output: {
       format: 'image/png' as const,
       quality: 1.0,
     },
+    progress: dispatchProgress,
   };
 }
 
@@ -39,6 +54,8 @@ export function warmUpBackgroundRemovalModel(model: ModelQuality): Promise<void>
     })
     .catch(() => {
       warmedModels.delete(model);
+      // Use a distinct cache mode on the next real run so lodash.memoize does not replay a rejected promise
+      modelCacheMode.set(model, 'default');
     })
     .finally(() => {
       warmupPromises.delete(model);
@@ -172,27 +189,24 @@ export async function runBackgroundRemoval(
     await inFlightWarmup;
   }
 
-  const baseConfig = buildBaseConfig(model);
-  const runOnce = () =>
-    removeBackground(prepared.blob, {
-      ...baseConfig,
-      progress: (key: string, current: number, total: number) => {
-        if (total > 0) {
-          const pct = Math.min(100, Math.max(0, Math.round((current / total) * 100)));
-          onProgress(key.includes('fetch') ? 'fetch' : 'compute', pct);
-        }
-      },
-    });
-
   let outputBlob: Blob;
+  activeProgressHandler = onProgress;
   try {
-    outputBlob = await runOnce();
-    warmedModels.add(model);
-  } catch {
-    // Recover cleanly if WebView cleared storage or evicted runtime buffers
-    warmedModels.delete(model);
-    outputBlob = await runOnce();
-    warmedModels.add(model);
+    try {
+      outputBlob = await removeBackground(prepared.blob, buildBaseConfig(model));
+      warmedModels.add(model);
+    } catch {
+      // Recover cleanly if WebView cleared storage, evicted runtime buffers, or cached a broken chunk
+      warmedModels.delete(model);
+      await clearPersistentModelCache();
+      modelCacheMode.set(model, 'reload');
+      outputBlob = await removeBackground(prepared.blob, buildBaseConfig(model, 'reload'));
+      warmedModels.add(model);
+    }
+  } finally {
+    if (activeProgressHandler === onProgress) {
+      activeProgressHandler = null;
+    }
   }
 
   const elapsedSeconds = Number(((performance.now() - t0) / 1000).toFixed(1));

@@ -380,7 +380,7 @@ export default function App() {
         return;
       }
 
-      if (initData && serverBotConfigured) {
+      if (initData && serverBotConfigured !== false) {
         const formData = new FormData();
         formData.append('initData', initData);
         formData.append('brandName', SITE_BRAND_NAME);
@@ -580,6 +580,7 @@ export default function App() {
                       e.stopPropagation();
                       const tg = getTelegramWebApp();
                       if (
+                        isInsideTelegramContext(tg) &&
                         tg &&
                         typeof tg.openTelegramLink === 'function' &&
                         /^https:\/\/t\.me\//i.test(AD_CONTACT.url)
@@ -602,7 +603,11 @@ export default function App() {
                   rel="noopener noreferrer"
                   onClick={(e) => {
                     const tg = getTelegramWebApp();
-                    if (tg && typeof tg.openTelegramLink === 'function') {
+                    if (
+                      isInsideTelegramContext(tg) &&
+                      tg &&
+                      typeof tg.openTelegramLink === 'function'
+                    ) {
                       e.preventDefault();
                       tg.openTelegramLink(TELEGRAM_CHANNEL_URL);
                     }
@@ -630,6 +635,7 @@ export default function App() {
                   onClick={(e) => {
                     const tg = getTelegramWebApp();
                     if (
+                      isInsideTelegramContext(tg) &&
                       tg &&
                       typeof tg.openTelegramLink === 'function' &&
                       /^https:\/\/t\.me\//i.test(AD_CONTACT.url)

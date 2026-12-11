@@ -187,13 +187,16 @@ async function fetchModelAssetWithPersistence(
  * downloaded models across images and WebView re-opens.
  */
 export function installPersistentModelCache(): void {
-  if (typeof window === 'undefined' || isInstalled) return;
-  if (typeof window.fetch !== 'function') return;
+  if (typeof globalThis === 'undefined' || isInstalled) return;
+  if (typeof globalThis.fetch !== 'function') return;
 
-  nativeFetch = window.fetch.bind(window);
   isInstalled = true;
+  nativeFetch = globalThis.fetch.bind(globalThis);
 
-  window.fetch = (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+  const wrappedFetch: typeof window.fetch = (
+    input: RequestInfo | URL,
+    init?: RequestInit
+  ): Promise<Response> => {
     const method = (
       init?.method ||
       (input instanceof Request ? input.method : 'GET')
@@ -212,4 +215,63 @@ export function installPersistentModelCache(): void {
 
     return nativeFetch!(input, init);
   };
+
+  try {
+    const desc = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
+    if (desc && desc.get && !desc.set) {
+      if (desc.configurable) {
+        Object.defineProperty(globalThis, 'fetch', {
+          value: wrappedFetch,
+          writable: true,
+          configurable: true,
+          enumerable: desc.enumerable ?? true,
+        });
+      }
+      // If getter-only and non-configurable (e.g. sandboxed preview iframe),
+      // skip patching cleanly and rely on HTTP force-cache + memoized ONNX session.
+      return;
+    }
+
+    if (!desc || desc.writable) {
+      globalThis.fetch = wrappedFetch;
+    } else if (desc.configurable) {
+      Object.defineProperty(globalThis, 'fetch', {
+        value: wrappedFetch,
+        writable: true,
+        configurable: true,
+        enumerable: desc.enumerable ?? true,
+      });
+    }
+  } catch {
+    // Gracefully skip fetch patching if the host environment locks globalThis.fetch
+  }
+}
+
+/**
+ * Clears cached AI model assets so a clean re-download can recover
+ * from truncated/corrupted WebView storage.
+ */
+export async function clearPersistentModelCache(): Promise<void> {
+  if (typeof window !== 'undefined' && 'caches' in window) {
+    try {
+      await window.caches.delete(CACHE_STORAGE_NAME);
+    } catch {
+      // Ignore cache deletion failures
+    }
+  }
+
+  const db = await getIdb();
+  if (!db) return;
+
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE_NAME, 'readwrite');
+      tx.objectStore(IDB_STORE_NAME).clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
 }

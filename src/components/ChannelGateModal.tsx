@@ -51,7 +51,7 @@ export function ChannelGateModal({
 
     setVerifying(true);
     try {
-      if (hasTelegramInitData && serverBotConfigured) {
+      if (hasTelegramInitData && serverBotConfigured !== false) {
         const res = await fetch(`${getApiBaseUrl()}/api/verify-channel`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },

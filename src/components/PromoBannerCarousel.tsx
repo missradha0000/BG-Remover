@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { ExternalLink, Image as ImageIcon } from 'lucide-react';
 import type { PromoBanner } from '../data/siteConfig';
-import { getTelegramWebApp } from '../types/telegram';
+import { getTelegramWebApp, isInsideTelegramContext } from '../types/telegram';
 
 interface PromoBannerCarouselProps {
   banners: ReadonlyArray<PromoBanner>;
@@ -97,6 +97,7 @@ export function PromoBannerCarousel({ banners }: PromoBannerCarouselProps) {
 
     const tg = getTelegramWebApp();
     if (
+      isInsideTelegramContext(tg) &&
       tg &&
       typeof tg.openTelegramLink === 'function' &&
       /^https:\/\/t\.me\//i.test(link)

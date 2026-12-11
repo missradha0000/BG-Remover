@@ -1,6 +1,6 @@
 name = "bg-remover"
 main = "src/index.js"
-compatibility_date = "2026-01-01"
+compatibility_date = "2025-01-01"
 
 [vars]
 WEBAPP_URL = "https://missradha0000.github.io/BG-Remover"
