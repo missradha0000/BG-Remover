@@ -1,68 +1,115 @@
-import { preload, removeBackground } from '@imgly/background-removal';
+import * as ort from 'onnxruntime-web';
 import type { BackdropId, ModelQuality } from '../types/telegram';
-import { clearPersistentModelCache, installPersistentModelCache } from './modelAssetCache';
+import {
+  clearPersistentModelCache,
+  getModelBinaryWithCache,
+  installPersistentModelCache,
+} from './modelAssetCache';
 
 export const MAX_BYTES = 12 * 1024 * 1024;
 export const MAX_DIMENSION = 2048;
 
-type ProgressHandler = (stage: 'fetch' | 'compute', pct: number) => void;
+/**
+ * BRIA RMBG-1.4 (Quantized ONNX, ~44 MB)
+ * Default remote URL from Hugging Face, with fallback/support for a locally hosted file.
+ */
+export const RMBG_MODEL_REMOTE_URL =
+  'https://huggingface.co/briaai/RMBG-1.4/resolve/main/onnx/model_quantized.onnx';
+export const RMBG_MODEL_LOCAL_URL = './model_quantized.onnx';
 
-const warmedModels = new Set<ModelQuality>();
-const warmupPromises = new Map<ModelQuality, Promise<void>>();
-const modelCacheMode = new Map<ModelQuality, RequestCache>();
-let activeProgressHandler: ProgressHandler | null = null;
-
-function dispatchProgress(key: string, current: number, total: number): void {
-  if (!activeProgressHandler || total <= 0) return;
-  const pct = Math.min(100, Math.max(0, Math.round((current / total) * 100)));
-  activeProgressHandler(key.includes('fetch') ? 'fetch' : 'compute', pct);
+// Configure ONNX Runtime Web WASM assets and single-thread safety for mobile WebViews
+if (typeof window !== 'undefined') {
+  ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.21.0/dist/';
+  if (typeof crossOriginIsolated === 'undefined' || !crossOriginIsolated) {
+    ort.env.wasm.numThreads = 1;
+  }
 }
 
-function buildBaseConfig(model: ModelQuality, cacheMode?: RequestCache) {
-  const effectiveCache = cacheMode ?? modelCacheMode.get(model) ?? 'force-cache';
-  return {
-    model,
-    fetchArgs: {
-      cache: effectiveCache,
-    },
-    output: {
-      format: 'image/png' as const,
-      quality: 1.0,
-    },
-    progress: dispatchProgress,
-  };
+let sessionInstance: ort.InferenceSession | null = null;
+let sessionLoadingPromise: Promise<ort.InferenceSession> | null = null;
+
+/**
+ * Resolves the active model URL.
+ * Checks if a locally hosted `model_quantized.onnx` file exists in the web root / public folder;
+ * otherwise uses the direct Hugging Face CDN URL.
+ */
+async function resolveModelUrl(): Promise<string> {
+  if (typeof window === 'undefined') return RMBG_MODEL_REMOTE_URL;
+  try {
+    const headCheck = await fetch(RMBG_MODEL_LOCAL_URL, { method: 'HEAD' });
+    if (headCheck.ok) {
+      return RMBG_MODEL_LOCAL_URL;
+    }
+  } catch {
+    // Continue with remote URL
+  }
+  return RMBG_MODEL_REMOTE_URL;
 }
 
 /**
- * Warms up and caches the ONNX inference session + model assets once per quality level.
- * Reuses the memoized in-memory session across images and persistent Cache Storage/IndexedDB
- * across Telegram WebView re-opens.
+ * Loads and initializes the BRIA RMBG-1.4 ONNX inference session.
+ * Reuses browser Cache Storage and IndexedDB so the 44MB model is fetched only once.
+ * Enables WebGPU with WASM fallback for optimal mobile inference speed.
  */
-export function warmUpBackgroundRemovalModel(model: ModelQuality): Promise<void> {
-  installPersistentModelCache();
-
-  if (warmedModels.has(model)) {
-    return Promise.resolve();
+async function getOrInitRmbgSession(
+  onProgress?: (stage: 'fetch' | 'compute', pct: number) => void
+): Promise<ort.InferenceSession> {
+  if (sessionInstance) {
+    return sessionInstance;
   }
 
-  const existing = warmupPromises.get(model);
-  if (existing) return existing;
+  if (sessionLoadingPromise) {
+    return sessionLoadingPromise;
+  }
 
-  const task = preload(buildBaseConfig(model))
-    .then(() => {
-      warmedModels.add(model);
-    })
-    .catch(() => {
-      warmedModels.delete(model);
-      // Use a distinct cache mode on the next real run so lodash.memoize does not replay a rejected promise
-      modelCacheMode.set(model, 'default');
-    })
-    .finally(() => {
-      warmupPromises.delete(model);
+  sessionLoadingPromise = (async () => {
+    installPersistentModelCache();
+
+    const modelUrl = await resolveModelUrl();
+    onProgress?.('fetch', 5);
+
+    const modelBuffer = await getModelBinaryWithCache(modelUrl, (pct) => {
+      onProgress?.('fetch', pct);
     });
 
-  warmupPromises.set(model, task);
-  return task;
+    onProgress?.('compute', 10);
+
+    // Optimize mobile speed: try WebGPU execution provider first, then WASM fallback
+    let session: ort.InferenceSession;
+    try {
+      session = await ort.InferenceSession.create(modelBuffer, {
+        executionProviders: ['webgpu', 'wasm'],
+        graphOptimizationLevel: 'all',
+      });
+    } catch (gpuError) {
+      console.warn('WebGPU execution provider failed, falling back to WASM:', gpuError);
+      session = await ort.InferenceSession.create(modelBuffer, {
+        executionProviders: ['wasm'],
+        graphOptimizationLevel: 'all',
+      });
+    }
+
+    sessionInstance = session;
+    return session;
+  })();
+
+  try {
+    return await sessionLoadingPromise;
+  } finally {
+    sessionLoadingPromise = null;
+  }
+}
+
+/**
+ * Warms up the BRIA RMBG-1.4 ONNX inference session in the background
+ * shortly after the web view loads.
+ */
+export async function warmUpBackgroundRemovalModel(_model?: ModelQuality): Promise<void> {
+  try {
+    await getOrInitRmbgSession();
+  } catch (err) {
+    console.warn('Background model warmup note:', err);
+  }
 }
 
 export interface PreparedImage {
@@ -173,47 +220,166 @@ export function prepareHighDetailImage(file: Blob): Promise<PreparedImage> {
   });
 }
 
+/**
+ * Executes BRIA RMBG-1.4 Quantized ONNX background removal directly on the client:
+ * 1. Resizes input image to 1024x1024.
+ * 2. Normalizes pixel values with mean [0.5, 0.5, 0.5] and std [1.0, 1.0, 1.0] (NCHW layout).
+ * 3. Runs ONNX inference using WebGPU or WASM fallback.
+ * 4. Applies output alpha mask back to original image resolution with GPU-accelerated canvas compositing.
+ */
 export async function runBackgroundRemoval(
   sourceBlob: Blob,
-  model: ModelQuality,
+  _model: ModelQuality,
   onProgress: (stage: 'fetch' | 'compute', pct: number) => void
 ): Promise<CutoutResult> {
-  installPersistentModelCache();
-
   const t0 = performance.now();
+
+  // 1. Prepare and cap oversized source image to prevent mobile memory pressure
+  onProgress('compute', 5);
   const prepared = await prepareHighDetailImage(sourceBlob);
+  const { width: origWidth, height: origHeight } = prepared;
 
-  // If a background warmup for this model is already in flight, await it to avoid duplicate work
-  const inFlightWarmup = warmupPromises.get(model);
-  if (inFlightWarmup) {
-    await inFlightWarmup;
-  }
-
-  let outputBlob: Blob;
-  activeProgressHandler = onProgress;
+  // 2. Load or reuse cached BRIA RMBG-1.4 session
+  let session: ort.InferenceSession;
   try {
-    try {
-      outputBlob = await removeBackground(prepared.blob, buildBaseConfig(model));
-      warmedModels.add(model);
-    } catch {
-      // Recover cleanly if WebView cleared storage, evicted runtime buffers, or cached a broken chunk
-      warmedModels.delete(model);
-      await clearPersistentModelCache();
-      modelCacheMode.set(model, 'reload');
-      outputBlob = await removeBackground(prepared.blob, buildBaseConfig(model, 'reload'));
-      warmedModels.add(model);
-    }
-  } finally {
-    if (activeProgressHandler === onProgress) {
-      activeProgressHandler = null;
-    }
+    session = await getOrInitRmbgSession(onProgress);
+  } catch (err) {
+    // If cached model was corrupted, clear local cache and retry once cleanly
+    await clearPersistentModelCache();
+    session = await getOrInitRmbgSession(onProgress);
   }
+
+  onProgress('compute', 25);
+
+  // 3. Load prepared image into DOM element to draw onto 1024x1024 inference canvas
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const el = new Image();
+    const url = URL.createObjectURL(prepared.blob);
+    el.onload = () => {
+      URL.revokeObjectURL(url);
+      resolve(el);
+    };
+    el.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error('Failed to load image for inference.'));
+    };
+    el.src = url;
+  });
+
+  onProgress('compute', 35);
+
+  // 4. Resize input image to 1024x1024 required by RMBG-1.4
+  const inputSize = 1024;
+  const canvas1024 = document.createElement('canvas');
+  canvas1024.width = inputSize;
+  canvas1024.height = inputSize;
+  const ctx1024 = canvas1024.getContext('2d', { willReadFrequently: true });
+  if (!ctx1024) throw new Error('Could not create 2D canvas context for inference.');
+
+  ctx1024.drawImage(img, 0, 0, inputSize, inputSize);
+  const { data: rgba } = ctx1024.getImageData(0, 0, inputSize, inputSize);
+
+  onProgress('compute', 45);
+
+  // 5. Normalize pixel values with mean [0.5, 0.5, 0.5] and std [1.0, 1.0, 1.0] in NCHW layout [1, 3, 1024, 1024]
+  const numPixels = inputSize * inputSize;
+  const floatData = new Float32Array(3 * numPixels);
+  const rOffset = 0;
+  const gOffset = numPixels;
+  const bOffset = 2 * numPixels;
+
+  for (let i = 0; i < numPixels; i++) {
+    const pi = i * 4;
+    floatData[rOffset + i] = rgba[pi] / 255.0 - 0.5;
+    floatData[gOffset + i] = rgba[pi + 1] / 255.0 - 0.5;
+    floatData[bOffset + i] = rgba[pi + 2] / 255.0 - 0.5;
+  }
+
+  const inputTensor = new ort.Tensor('float32', floatData, [1, 3, inputSize, inputSize]);
+
+  onProgress('compute', 60);
+
+  // 6. Run ONNX model inference
+  const inputName = session.inputNames[0] || 'input';
+  const feeds = { [inputName]: inputTensor };
+  const results = await session.run(feeds);
+  const outputName = session.outputNames[0] || 'output';
+  const outputTensor = results[outputName];
+  const rawMask = outputTensor.data as Float32Array;
+
+  onProgress('compute', 80);
+
+  // 7. Postprocess mask: min-max normalization per RMBG-1.4 specification
+  let minVal = Infinity;
+  let maxVal = -Infinity;
+  for (let i = 0; i < numPixels; i++) {
+    const v = rawMask[i];
+    if (v < minVal) minVal = v;
+    if (v > maxVal) maxVal = v;
+  }
+  const range = maxVal - minVal || 1.0;
+
+  // Create 1024x1024 alpha mask canvas
+  const maskCanvas = document.createElement('canvas');
+  maskCanvas.width = inputSize;
+  maskCanvas.height = inputSize;
+  const maskCtx = maskCanvas.getContext('2d');
+  if (!maskCtx) throw new Error('Could not create mask canvas context.');
+
+  const maskImageData = maskCtx.createImageData(inputSize, inputSize);
+  const maskPixels = maskImageData.data;
+
+  for (let i = 0; i < numPixels; i++) {
+    const norm = (rawMask[i] - minVal) / range;
+    const alpha = Math.max(0, Math.min(255, Math.round(norm * 255)));
+    const pi = i * 4;
+    maskPixels[pi] = 255;
+    maskPixels[pi + 1] = 255;
+    maskPixels[pi + 2] = 255;
+    maskPixels[pi + 3] = alpha;
+  }
+  maskCtx.putImageData(maskImageData, 0, 0);
+
+  onProgress('compute', 90);
+
+  // 8. Apply output alpha mask back to original image resolution with bilinear smoothing
+  const outCanvas = document.createElement('canvas');
+  outCanvas.width = origWidth;
+  outCanvas.height = origHeight;
+  const outCtx = outCanvas.getContext('2d');
+  if (!outCtx) throw new Error('Could not create output canvas context.');
+
+  outCtx.imageSmoothingEnabled = true;
+  outCtx.imageSmoothingQuality = 'high';
+
+  // Draw full-resolution original image
+  outCtx.drawImage(img, 0, 0, origWidth, origHeight);
+
+  // Mask using the interpolated alpha mask
+  outCtx.globalCompositeOperation = 'destination-in';
+  outCtx.drawImage(maskCanvas, 0, 0, origWidth, origHeight);
+
+  onProgress('compute', 98);
+
+  // 9. Export transparent PNG blob
+  const outputBlob = await new Promise<Blob>((resolve, reject) => {
+    outCanvas.toBlob(
+      (blob) => {
+        if (blob) resolve(blob);
+        else reject(new Error('Failed to generate PNG cutout.'));
+      },
+      'image/png',
+      1.0
+    );
+  });
+
+  onProgress('compute', 100);
 
   const elapsedSeconds = Number(((performance.now() - t0) / 1000).toFixed(1));
   return {
     blob: outputBlob,
-    width: prepared.width,
-    height: prepared.height,
+    width: origWidth,
+    height: origHeight,
     elapsedSeconds,
   };
 }

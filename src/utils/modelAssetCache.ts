@@ -18,8 +18,11 @@ const inFlightRequests = new Map<string, Promise<Response>>();
 let idbPromise: Promise<IDBDatabase | null> | null = null;
 
 function isCacheableModelAsset(url: string): boolean {
+  if (url.includes('model_quantized.onnx') || url.includes('RMBG-1.4')) return true;
+  if (url.includes('onnxruntime-web')) return true;
   if (MODEL_ASSET_HOST_RE.test(url)) return true;
   if (url.includes('background-removal-data') && MODEL_BINARY_EXT_RE.test(url)) return true;
+  if (MODEL_BINARY_EXT_RE.test(url)) return true;
   return false;
 }
 
@@ -274,4 +277,112 @@ export async function clearPersistentModelCache(): Promise<void> {
       resolve();
     }
   });
+}
+
+/**
+ * Loads a model binary (such as BRIA RMBG-1.4 ONNX, ~44MB) from browser
+ * Cache Storage or IndexedDB if present; otherwise fetches with streaming progress
+ * and persists it locally so it only downloads once on mobile.
+ */
+export async function getModelBinaryWithCache(
+  url: string,
+  onProgress?: (pct: number) => void
+): Promise<ArrayBuffer> {
+  // 1. Check native Cache Storage
+  try {
+    const cachedResponse = await readFromCacheStorage(url);
+    if (cachedResponse) {
+      const buffer = await cachedResponse.arrayBuffer();
+      if (buffer.byteLength > 1024 * 1024) {
+        onProgress?.(100);
+        return buffer;
+      }
+    }
+  } catch {
+    // Continue to IDB
+  }
+
+  // 2. Check IndexedDB
+  try {
+    const idbResponse = await readFromIndexedDb(url);
+    if (idbResponse) {
+      const buffer = await idbResponse.arrayBuffer();
+      if (buffer.byteLength > 1024 * 1024) {
+        void writeToCacheStorage(
+          url,
+          new Response(buffer.slice(0), {
+            headers: {
+              'Content-Type': 'application/octet-stream',
+              'Content-Length': String(buffer.byteLength),
+            },
+          })
+        );
+        onProgress?.(100);
+        return buffer;
+      }
+    }
+  } catch {
+    // Continue to network fetch
+  }
+
+  // 3. Network fetch with streaming progress
+  onProgress?.(1);
+  const response = await fetch(url, { mode: 'cors' });
+  if (!response.ok) {
+    throw new Error(`Failed to load model from ${url}: HTTP ${response.status}`);
+  }
+
+  const lengthHeader = response.headers.get('content-length');
+  const totalBytes = lengthHeader ? parseInt(lengthHeader, 10) : 44_403_226;
+
+  let arrayBuffer: ArrayBuffer;
+  const reader = response.body?.getReader();
+
+  if (reader && typeof ReadableStream !== 'undefined') {
+    const chunks: Uint8Array[] = [];
+    let receivedBytes = 0;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        chunks.push(value);
+        receivedBytes += value.length;
+        if (totalBytes > 0 && onProgress) {
+          const pct = Math.min(99, Math.max(1, Math.round((receivedBytes / totalBytes) * 100)));
+          onProgress(pct);
+        }
+      }
+    }
+
+    const merged = new Uint8Array(receivedBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.length;
+    }
+    arrayBuffer = merged.buffer;
+  } else {
+    arrayBuffer = await response.arrayBuffer();
+  }
+
+  onProgress?.(100);
+
+  // 4. Save to both Cache Storage and IndexedDB asynchronously
+  try {
+    const toStore = arrayBuffer.slice(0);
+    const storeResponse = new Response(toStore, {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': String(arrayBuffer.byteLength),
+      },
+    });
+    void writeToCacheStorage(url, storeResponse.clone());
+    void writeToIndexedDb(url, storeResponse);
+  } catch {
+    // Ignore storage quota or restricted WebView errors
+  }
+
+  return arrayBuffer;
 }
