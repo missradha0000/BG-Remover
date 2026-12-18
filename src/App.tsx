@@ -422,9 +422,10 @@ export default function App() {
           window.location.hostname === '127.0.0.1' ||
           window.location.hostname.endsWith('.run.app'));
 
+      const base = (SEND_TO_CHAT_ENDPOINT.trim() || CLOUDFLARE_WORKER_URL).replace(/\/+$/, '');
       const targetEndpoint = isLocalOrPreview
         ? '/api/send-to-chat'
-        : (SEND_TO_CHAT_ENDPOINT.trim() || CLOUDFLARE_WORKER_URL);
+        : (base.endsWith('/api/send-to-chat') || base.endsWith('/send-to-chat') ? base : `${base}/api/send-to-chat`);
 
       const res = await fetch(targetEndpoint, {
         method: 'POST',
@@ -438,7 +439,7 @@ export default function App() {
       if (!res.ok || !payload?.ok) {
         const errorMsg =
           payload?.error ||
-          `Failed to deliver PNG to your Telegram chat (HTTP ${res.status}). Ensure you started the bot with /start.`;
+          `Failed to deliver PNG to your Telegram chat (HTTP ${res.status}). Ensure you started the bot with /start and worker is active.`;
         if (tg && typeof tg.showAlert === 'function') {
           tg.showAlert(errorMsg);
         }
@@ -455,8 +456,13 @@ export default function App() {
         text: 'PNG file sent to your Telegram chat!',
       });
     } catch (err) {
-      const errorMsg =
-        err instanceof Error ? err.message : 'Could not send PNG to Telegram chat.';
+      const rawMsg = err instanceof Error ? err.message : '';
+      const isFetchError =
+        !rawMsg || rawMsg.includes('Failed to fetch') || rawMsg.includes('NetworkError');
+      const errorMsg = isFetchError
+        ? `Cannot connect to Cloudflare Worker (${CLOUDFLARE_WORKER_URL}). Cloudflare returned 404 (error 1042). Please ensure your worker is deployed and active in Cloudflare.`
+        : (err instanceof Error ? err.message : 'Could not send PNG to Telegram chat.');
+
       if (tg && typeof tg.showAlert === 'function') {
         tg.showAlert(errorMsg);
       }

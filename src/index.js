@@ -51,18 +51,15 @@ function getAllowedOrigin(request, env) {
   return allowed.has(origin) ? origin : null;
 }
 
-function corsHeaders(request, env) {
-  const origin = getAllowedOrigin(request, env);
-  const headers = {
+function corsHeaders(request, _env) {
+  const origin = request.headers.get('Origin') || '*';
+  return {
+    'Access-Control-Allow-Origin': origin === 'null' ? '*' : origin,
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, X-Requested-With, Authorization',
     'Access-Control-Max-Age': '86400',
     Vary: 'Origin',
   };
-  if (origin) {
-    headers['Access-Control-Allow-Origin'] = origin;
-  }
-  return headers;
 }
 
 function jsonResponse(data, status, request, env) {
