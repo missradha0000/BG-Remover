@@ -29,14 +29,24 @@ export const LOCAL_MODEL_CANDIDATES = [
   './model_quantized.onnx',
 ];
 
+export const isMobileDevice = (): boolean => {
+  if (typeof navigator === 'undefined') return false;
+  return /Android|iPhone|iPad/i.test(navigator.userAgent);
+};
+
 // Enable hardware acceleration in ONNX Runtime Web
 if (typeof window !== 'undefined') {
   ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.21.0/dist/';
   ort.env.wasm.simd = true;
-  ort.env.wasm.numThreads =
-    typeof navigator !== 'undefined' && navigator.hardwareConcurrency
-      ? Math.min(4, navigator.hardwareConcurrency)
-      : 2;
+  // On mobile devices, force single-thread WASM to prevent SharedArrayBuffer/worker thread deadlocks in Telegram WebView
+  if (isMobileDevice()) {
+    ort.env.wasm.numThreads = 1;
+  } else {
+    ort.env.wasm.numThreads =
+      typeof navigator !== 'undefined' && navigator.hardwareConcurrency
+        ? Math.min(4, navigator.hardwareConcurrency)
+        : 2;
+  }
 }
 
 let sessionInstance: ort.InferenceSession | null = null;
@@ -90,15 +100,19 @@ async function getOrInitInferenceSession(
 
     onProgress?.('compute', 10);
 
-    // Optimize mobile speed: WebGPU with WASM fallback + full graph optimization
+    const isMobile = isMobileDevice();
+
+    // On mobile devices, force pure WASM (disable WebGPU) to prevent mobile Telegram WebView freeze at 25%
+    const executionProviders = isMobile ? ['wasm'] : ['webgpu', 'wasm'];
+
     let session: ort.InferenceSession;
     try {
       session = await ort.InferenceSession.create(modelBuffer, {
-        executionProviders: ['webgpu', 'wasm'],
+        executionProviders,
         graphOptimizationLevel: 'all',
       });
-    } catch (gpuError) {
-      console.warn('WebGPU execution provider failed, falling back to WASM:', gpuError);
+    } catch (primaryError) {
+      console.warn('Primary execution provider failed, falling back to pure WASM:', primaryError);
       session = await ort.InferenceSession.create(modelBuffer, {
         executionProviders: ['wasm'],
         graphOptimizationLevel: 'all',
@@ -271,6 +285,8 @@ export async function runBackgroundRemoval(
   }
 
   onProgress('compute', 25);
+  // Yield to browser main thread so Telegram WebView paints the 25% progress state smoothly
+  await new Promise((resolve) => setTimeout(resolve, 10));
 
   // 3. Load prepared image into DOM element to draw onto inference canvas
   const img = await new Promise<HTMLImageElement>((resolve, reject) => {
@@ -290,9 +306,10 @@ export async function runBackgroundRemoval(
   onProgress('compute', 35);
 
   // 4. Optimize Model Input Size for Mobile Speed:
-  // Use 512x512 for fast processing under 5s, or 768x768 for high detail mode.
-  // Fallback to 1024x1024 if a model with fixed dimensions is loaded.
-  const preferredSize = model === 'isnet' ? 768 : 512;
+  // On mobile devices, force 512x512 "Fast" mode to complete inference in 2-4s without freezing.
+  // On desktop, allow 768x768 for High Detail mode.
+  const isMobile = isMobileDevice();
+  const preferredSize = isMobile ? 512 : (model === 'isnet' ? 768 : 512);
   let inputSize = preferredSize;
   let results: ort.InferenceSession.OnnxValueMapType;
 
@@ -323,6 +340,7 @@ export async function runBackgroundRemoval(
   };
 
   onProgress('compute', 50);
+  await new Promise((resolve) => setTimeout(resolve, 10));
 
   // 5. Run ONNX model inference (dynamically resolves input and output tensor names)
   const inputName = session.inputNames[0] || 'input_image';

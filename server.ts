@@ -217,7 +217,7 @@ async function startServer() {
     res.send(item.buffer);
   });
 
-  app.post(['/api/send-to-chat', '/api/send-png'], (req, res) => {
+  app.post(['/send-to-chat', '/api/send-to-chat', '/send-png', '/api/send-png'], (req, res) => {
     upload.single('document')(req, res, async (uploadErr) => {
       if (uploadErr) {
         const message =

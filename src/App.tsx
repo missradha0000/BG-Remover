@@ -14,6 +14,7 @@ import { PromoBannerCarousel } from './components/PromoBannerCarousel';
 import { SiteFooter } from './components/SiteFooter';
 import {
   AD_CONTACT,
+  CLOUDFLARE_WORKER_URL,
   getApiBaseUrl,
   PROMO_BANNERS,
   SEND_TO_CHAT_ENDPOINT,
@@ -37,6 +38,7 @@ import {
   buildCutoutFileName,
   exportPngWithBackdrop,
   formatFileSize,
+  isMobileDevice,
   MAX_BYTES,
   runBackgroundRemoval,
   validateEndpointUrl,
@@ -76,7 +78,10 @@ export default function App() {
   const [dimensions, setDimensions] = useState<{ width: number; height: number } | null>(null);
   const [elapsedSeconds, setElapsedSeconds] = useState<number | null>(null);
 
-  const [modelQuality, setModelQuality] = useState<ModelQuality>('isnet');
+  // On mobile devices, default to 'isnet_fp16' (Fast 512x512) mode to prevent 25% freeze
+  const [modelQuality, setModelQuality] = useState<ModelQuality>(() =>
+    isMobileDevice() ? 'isnet_fp16' : 'isnet'
+  );
   const [compareMode, setCompareMode] = useState<CompareMode>('side-by-side');
   const [backdrop, setBackdrop] = useState<BackdropId>('transparent');
 
@@ -108,7 +113,7 @@ export default function App() {
 
     // Quietly warm up cached model/session after initial paint so first cutout is fast
     const idleTimer = window.setTimeout(() => {
-      void warmUpBackgroundRemovalModel('isnet');
+      void warmUpBackgroundRemovalModel(isMobileDevice() ? 'isnet_fp16' : 'isnet');
     }, 600);
 
     let cancelled = false;
@@ -411,8 +416,15 @@ export default function App() {
       formData.append('initData', initData);
       formData.append('brandName', SITE_BRAND_NAME);
 
-      const targetEndpoint =
-        SEND_TO_CHAT_ENDPOINT.trim() || `${getApiBaseUrl()}/api/send-to-chat`;
+      const isLocalOrPreview =
+        typeof window !== 'undefined' &&
+        (window.location.hostname === 'localhost' ||
+          window.location.hostname === '127.0.0.1' ||
+          window.location.hostname.endsWith('.run.app'));
+
+      const targetEndpoint = isLocalOrPreview
+        ? '/api/send-to-chat'
+        : (SEND_TO_CHAT_ENDPOINT.trim() || CLOUDFLARE_WORKER_URL);
 
       const res = await fetch(targetEndpoint, {
         method: 'POST',

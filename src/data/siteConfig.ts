@@ -27,11 +27,11 @@ export const SITE_BRAND_NAME = 'Tveezal BG';
 export const CLOUDFLARE_WORKER_URL = 'https://bg-remover.missradha0000.workers.dev';
 
 /**
- * Optional custom Telegram bot endpoint (HTTPS) that receives FormData
- * (initData, userId, brandName, document) and sends the PNG via Telegram sendDocument.
- * Leave empty ("") to use the configured Cloudflare Worker / local backend route.
+ * Dedicated Telegram bot endpoint (HTTPS) that receives FormData
+ * (initData, chat_id, userId, brandName, document) and forwards the PNG
+ * to Telegram Bot API sendDocument.
  */
-export const SEND_TO_CHAT_ENDPOINT = '';
+export const SEND_TO_CHAT_ENDPOINT = 'https://bg-remover.missradha0000.workers.dev';
 
 export function getApiBaseUrl(): string {
   if (typeof window === 'undefined') return '';

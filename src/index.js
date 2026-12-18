@@ -43,17 +43,15 @@ function getAllowedOrigin(request, env) {
   return allowed.has(origin) ? origin : null;
 }
 
-function corsHeaders(request, env) {
-  const origin = getAllowedOrigin(request, env);
-  const headers = {
+function corsHeaders(request, _env) {
+  const origin = request.headers.get('Origin') || '*';
+  return {
+    'Access-Control-Allow-Origin': origin === 'null' ? '*' : origin,
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type',
+    'Access-Control-Allow-Headers': 'Content-Type, X-Requested-With, Authorization',
+    'Access-Control-Max-Age': '86400',
     Vary: 'Origin',
   };
-  if (origin) {
-    headers['Access-Control-Allow-Origin'] = origin;
-  }
-  return headers;
 }
 
 function jsonResponse(data, status, request, env) {
@@ -573,22 +571,30 @@ export default {
       return new Response('Method Not Allowed', { status: 405 });
     }
 
-    // WebView helper endpoints for GitHub Pages static frontend
+    const contentType = request.headers.get('content-type') || '';
+    const isMultipart = contentType.includes('multipart/form-data');
+
+    // Prepare temporary download endpoint for Telegram WebApp native downloadFile
+    if (url.pathname === '/prepare-download' || url.pathname === '/api/prepare-download') {
+      return handlePrepareDownload(request, env);
+    }
+
+    // Channel membership verification endpoint
     if (url.pathname === '/verify-channel' || url.pathname === '/api/verify-channel') {
       return handleVerifyChannelRequest(request, env);
     }
 
+    // Send PNG to Telegram Chat delivery:
+    // Handles POST to root 'https://bg-remover.missradha0000.workers.dev' (with or without trailing slash)
+    // as well as explicit /send-to-chat, /api/send-to-chat, /send-png, and /api/send-png endpoints.
     if (
       url.pathname === '/send-to-chat' ||
       url.pathname === '/api/send-to-chat' ||
       url.pathname === '/send-png' ||
-      url.pathname === '/api/send-png'
+      url.pathname === '/api/send-png' ||
+      ((url.pathname === '/' || url.pathname === '') && isMultipart)
     ) {
       return handleSendPngRequest(request, env);
-    }
-
-    if (url.pathname === '/prepare-download' || url.pathname === '/api/prepare-download') {
-      return handlePrepareDownload(request, env);
     }
 
     // Telegram Bot webhook handler
