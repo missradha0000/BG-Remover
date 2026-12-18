@@ -197,15 +197,16 @@ function isValidPngBytes(bytes) {
   return true;
 }
 
-function sanitizeFileName(rawName) {
-  const base = typeof rawName === 'string' ? rawName : 'cutout.png';
+function sanitizeFileName(rawName, isPdf = false) {
+  const base = typeof rawName === 'string' ? rawName : isPdf ? 'cutout.pdf' : 'cutout.png';
   const cleaned = base
     .replace(/[/\\:*?"<>|\x00-\x1f]/g, '')
     .replace(/\s+/g, '-')
     .replace(/[^a-zA-Z0-9._-]/g, '')
     .slice(0, 80);
-  const stem = cleaned.replace(/\.png$/i, '') || 'cutout';
-  return `${stem}.png`;
+  const ext = isPdf ? '.pdf' : '.png';
+  const stem = cleaned.replace(/\.(png|pdf)$/i, '') || 'cutout';
+  return `${stem}${ext}`;
 }
 
 function extractUserId(text) {
@@ -321,8 +322,13 @@ async function handleSendFile(request, env) {
   }
 
   const bytes = new Uint8Array(await file.arrayBuffer());
-  const rawFileName = form.get('fileName') || file.name || 'removed-bg.png';
-  const safeFileName = sanitizeFileName(rawFileName);
+  const isPdf = file.type === 'application/pdf' || String(form.get('fileName') || '').toLowerCase().endsWith('.pdf');
+  if (!isPdf && !isValidPngBytes(bytes)) {
+    return jsonResponse({ ok: false, error: 'Only valid PNG image files are supported.' }, 400, request, env);
+  }
+
+  const rawFileName = form.get('fileName') || file.name || (isPdf ? 'removed-bg.pdf' : 'removed-bg.png');
+  const safeFileName = sanitizeFileName(rawFileName, isPdf);
 
   const rawCaption = form.get('caption');
   const caption =
@@ -334,7 +340,7 @@ async function handleSendFile(request, env) {
   const tgForm = new FormData();
   tgForm.append('chat_id', targetChatId);
   tgForm.append('caption', caption);
-  tgForm.append('document', new Blob([bytes], { type: 'image/png' }), safeFileName);
+  tgForm.append('document', new Blob([bytes], { type: isPdf ? 'application/pdf' : 'image/png' }), safeFileName);
 
   // Attach sponsored channel button and WebApp button
   const shoppingUrl = getShoppingChannelUrl(env);
@@ -373,6 +379,73 @@ async function handleSendFile(request, env) {
     request,
     env
   );
+}
+
+/**
+ * Handles POST /verify-channel to check @emotch membership
+ */
+async function handleVerifyChannel(request, env) {
+  const token = getBotToken(env);
+  if (!token) {
+    return jsonResponse({ ok: false, joined: false, error: 'BOT_TOKEN is not configured.' }, 503, request, env);
+  }
+
+  const body = await request.json().catch(() => null);
+  const initData = typeof body?.initData === 'string' ? body.initData : '';
+  const verified = await verifyTelegramInitData(initData, token);
+  if (!verified.valid || !verified.user?.id) {
+    return jsonResponse(
+      { ok: false, joined: false, error: verified.reason || 'Verification failed.' },
+      401,
+      request,
+      env
+    );
+  }
+
+  const requiredChannel =
+    (typeof env?.REQUIRED_CHANNEL === 'string' && env.REQUIRED_CHANNEL.trim()) ||
+    DEFAULT_REQUIRED_CHANNEL;
+
+  const url = new URL(`https://api.telegram.org/bot${token}/getChatMember`);
+  url.searchParams.set('chat_id', requiredChannel);
+  url.searchParams.set('user_id', String(verified.user.id));
+
+  const tgRes = await fetch(url.toString(), { method: 'GET' });
+  const tgJson = await tgRes.json().catch(() => null);
+  if (!tgRes.ok || !tgJson?.ok || !tgJson.result) {
+    return jsonResponse(
+      {
+        ok: false,
+        joined: false,
+        error: `Could not verify membership right now. Ensure the bot is an admin in ${requiredChannel}.`,
+      },
+      502,
+      request,
+      env
+    );
+  }
+
+  const status = tgJson.result.status;
+  const isMember =
+    status === 'member' ||
+    status === 'administrator' ||
+    status === 'creator' ||
+    (status === 'restricted' && tgJson.result.is_member === true);
+
+  if (!isMember) {
+    return jsonResponse(
+      {
+        ok: true,
+        joined: false,
+        error: `Please join ${requiredChannel} first, then tap Verify again.`,
+      },
+      200,
+      request,
+      env
+    );
+  }
+
+  return jsonResponse({ ok: true, joined: true }, 200, request, env);
 }
 
 /**
@@ -524,6 +597,11 @@ export default {
 
     const contentType = request.headers.get('content-type') || '';
     const isMultipart = contentType.includes('multipart/form-data');
+
+    // Channel membership verification
+    if (url.pathname === '/verify-channel' || url.pathname === '/api/verify-channel') {
+      return handleVerifyChannel(request, env);
+    }
 
     // POST /send-file (also /send-to-chat, /api/send-file, /send-png)
     if (

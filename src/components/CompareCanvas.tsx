@@ -1,10 +1,10 @@
-import { useRef, useState } from 'react';
-import { Columns2, Image as ImageIcon, Loader2, SlidersHorizontal } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Columns2, Image as ImageIcon, SlidersHorizontal } from 'lucide-react';
 import type { BackdropId, CompareMode } from '../types/telegram';
 import { BACKDROP_OPTIONS } from '../utils/imageProcessing';
 
 interface CompareCanvasProps {
-  originalUrl: string;
+  originalUrl: string | null;
   resultUrl: string | null;
   isProcessing: boolean;
   statusMessage: string;
@@ -38,6 +38,14 @@ export function CompareCanvas({
   const [origFailed, setOrigFailed] = useState(false);
   const [resFailed, setResFailed] = useState(false);
   const sliderBoxRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setOrigFailed(false);
+  }, [originalUrl]);
+
+  useEffect(() => {
+    setResFailed(false);
+  }, [resultUrl]);
 
   const selectedBackdrop =
     BACKDROP_OPTIONS.find((item) => item.id === backdrop) ?? BACKDROP_OPTIONS[0];
@@ -193,13 +201,22 @@ export function CompareCanvas({
               <span className="font-mono text-[11px] font-normal text-stone-400">Input</span>
             </figcaption>
             <div className="bg-stone-100 rounded-xl min-h-[220px] sm:min-h-[300px] max-h-[400px] flex items-center justify-center overflow-hidden border border-stone-200/80">
-              {origFailed ? (
+              {!originalUrl ? (
+                <div className="flex flex-col items-center gap-2.5 p-6 text-stone-600 text-xs">
+                  <span
+                    className="w-6 h-6 rounded-full border-2 border-stone-300 border-t-stone-900 gpu-spinner shrink-0"
+                    aria-hidden="true"
+                  />
+                  <span>Loading photo preview...</span>
+                </div>
+              ) : origFailed ? (
                 <div className="flex flex-col items-center gap-2 p-6 text-stone-400 text-xs">
                   <ImageIcon className="w-7 h-7" aria-hidden="true" />
                   <span>Preview unavailable</span>
                 </div>
               ) : (
                 <img
+                  key={originalUrl}
                   src={originalUrl}
                   alt="Uploaded original photo"
                   referrerPolicy="no-referrer"
@@ -281,17 +298,19 @@ export function CompareCanvas({
               className="max-w-full max-h-[440px] w-auto h-auto object-contain block pointer-events-none"
             />
 
-            <div
-              className="absolute inset-0 flex items-center justify-center pointer-events-none"
-              style={{ clipPath: `inset(0 ${100 - splitPct}% 0 0)` }}
-            >
-              <img
-                src={originalUrl}
-                alt="Original photo comparison"
-                referrerPolicy="no-referrer"
-                className="max-w-full max-h-[440px] w-auto h-auto object-contain block"
-              />
-            </div>
+            {originalUrl && (
+              <div
+                className="absolute inset-0 flex items-center justify-center pointer-events-none"
+                style={{ clipPath: `inset(0 ${100 - splitPct}% 0 0)` }}
+              >
+                <img
+                  src={originalUrl}
+                  alt="Original photo comparison"
+                  referrerPolicy="no-referrer"
+                  className="max-w-full max-h-[440px] w-auto h-auto object-contain block"
+                />
+              </div>
+            )}
 
             <div
               className="absolute top-0 bottom-0 w-0.5 bg-stone-950/85 pointer-events-none"

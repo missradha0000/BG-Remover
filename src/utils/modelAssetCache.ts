@@ -280,10 +280,26 @@ export async function clearPersistentModelCache(): Promise<void> {
   });
 }
 
+export async function hasCachedModelBinary(url: string): Promise<boolean> {
+  try {
+    const cached = await readFromCacheStorage(url);
+    if (cached) return true;
+  } catch {
+    // Ignore
+  }
+  try {
+    const idb = await readFromIndexedDb(url);
+    if (idb) return true;
+  } catch {
+    // Ignore
+  }
+  return false;
+}
+
 /**
- * Loads a model binary (such as BRIA RMBG-1.4 ONNX, ~44MB) from browser
- * Cache Storage or IndexedDB if present; otherwise fetches with streaming progress
- * and persists it locally so it only downloads once on mobile.
+ * Loads a model binary from browser Cache Storage or IndexedDB if present;
+ * otherwise fetches with streaming progress and persists it locally without
+ * duplicating multi-megabyte buffers synchronously in mobile RAM.
  */
 export async function getModelBinaryWithCache(
   url: string,
@@ -309,15 +325,6 @@ export async function getModelBinaryWithCache(
     if (idbResponse) {
       const buffer = await idbResponse.arrayBuffer();
       if (buffer.byteLength > 1024 * 1024) {
-        void writeToCacheStorage(
-          url,
-          new Response(buffer.slice(0), {
-            headers: {
-              'Content-Type': 'application/octet-stream',
-              'Content-Length': String(buffer.byteLength),
-            },
-          })
-        );
         onProgress?.(100);
         return buffer;
       }
@@ -334,7 +341,7 @@ export async function getModelBinaryWithCache(
   }
 
   const lengthHeader = response.headers.get('content-length');
-  const totalBytes = lengthHeader ? parseInt(lengthHeader, 10) : 44_403_226;
+  const totalBytes = lengthHeader ? parseInt(lengthHeader, 10) : 88_000_000;
 
   let arrayBuffer: ArrayBuffer;
   const reader = response.body?.getReader();
@@ -362,6 +369,7 @@ export async function getModelBinaryWithCache(
       merged.set(chunk, offset);
       offset += chunk.length;
     }
+    chunks.length = 0; // Release chunk references immediately
     arrayBuffer = merged.buffer;
   } else {
     arrayBuffer = await response.arrayBuffer();
@@ -369,21 +377,26 @@ export async function getModelBinaryWithCache(
 
   onProgress?.(100);
 
-  // 4. Save to both Cache Storage and IndexedDB asynchronously
-  try {
-    const toStore = arrayBuffer.slice(0);
-    const storeResponse = new Response(toStore, {
-      status: 200,
-      headers: {
-        'Content-Type': 'application/octet-stream',
-        'Content-Length': String(arrayBuffer.byteLength),
-      },
-    });
-    void writeToCacheStorage(url, storeResponse.clone());
-    void writeToIndexedDb(url, storeResponse);
-  } catch {
-    // Ignore storage quota or restricted WebView errors
-  }
+  // 4. Persist to Cache Storage first, falling back to IndexedDB only if Cache Storage fails
+  window.setTimeout(() => {
+    try {
+      const storeResponse = new Response(arrayBuffer, {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': String(arrayBuffer.byteLength),
+        },
+      });
+      void writeToCacheStorage(url, storeResponse.clone()).then((stored) => {
+        if (!stored) {
+          void writeToIndexedDb(url, storeResponse);
+        }
+      });
+    } catch {
+      // Ignore storage quota or restricted WebView errors
+    }
+  }, 50);
 
   return arrayBuffer;
 }
+

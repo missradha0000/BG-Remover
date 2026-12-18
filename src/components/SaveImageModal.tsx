@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { CheckCircle2, Download, Loader2, Send, Share2, X } from 'lucide-react';
 import { getTelegramWebApp, isInsideTelegramContext } from '../types/telegram';
 import { sendCutoutToTelegramChat } from '../utils/telegramDelivery';
@@ -25,6 +25,12 @@ export function SaveImageModal({
     kind: 'success' | 'error';
     text: string;
   } | null>(null);
+
+  useEffect(() => {
+    setSentToChat(false);
+    setChatFeedback(null);
+    setSendingToChat(false);
+  }, [open, imageUrl]);
 
   if (!open || !imageUrl) return null;
 

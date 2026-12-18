@@ -39,10 +39,11 @@ import {
   buildCutoutFileName,
   exportPngWithBackdrop,
   formatFileSize,
+  getMaxDimensionForDevice,
   isMobileDevice,
   MAX_BYTES,
+  prepareHighDetailImage,
   runBackgroundRemoval,
-  validateEndpointUrl,
   warmUpBackgroundRemovalModel,
 } from './utils/imageProcessing';
 import { installPersistentModelCache } from './utils/modelAssetCache';
@@ -89,6 +90,7 @@ export default function App() {
   const [compareMode, setCompareMode] = useState<CompareMode>('side-by-side');
   const [backdrop, setBackdrop] = useState<BackdropId>('transparent');
 
+  const [studioActive, setStudioActive] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
   const [progressPct, setProgressPct] = useState(0);
@@ -175,17 +177,17 @@ export default function App() {
   };
 
   const processBlob = useCallback(async (file: Blob, quality: ModelQuality, countUsage = true) => {
-    if (file.type && !file.type.startsWith('image/')) {
+    if (file.type && !file.type.startsWith('image/') && file.type !== 'application/octet-stream') {
       setBanner({
         kind: 'error',
-        text: 'Please choose a JPG, PNG, or WebP photo.',
+        text: 'Please choose a photo (JPG, PNG, WebP, or gallery image).',
       });
       return;
     }
     if (file.size > MAX_BYTES) {
       setBanner({
         kind: 'error',
-        text: 'File is larger than 12 MB. Please select a smaller image.',
+        text: 'File is larger than 20 MB. Please select a smaller image.',
       });
       return;
     }
@@ -201,6 +203,8 @@ export default function App() {
     abortControllerRef.current = abortController;
     const currentJobId = ++jobIdRef.current;
 
+    // Immediately switch UI into Studio view so screen never looks frozen for 2-3s while decoding
+    setStudioActive(true);
     setIsStalled(false);
     setBanner(null);
     setSentToChat(false);
@@ -209,13 +213,24 @@ export default function App() {
     setElapsedSeconds(null);
     setDimensions(null);
     setSourceBlob(file);
-    replaceOriginalUrl(URL.createObjectURL(file));
+    replaceOriginalUrl(null);
     replaceResultUrl(null);
     setCompareMode('side-by-side');
 
     setIsProcessing(true);
-    setProgressPct(5);
-    setStatusMessage('Preparing photo for neural engine...');
+    setProgressPct(3);
+    setStatusMessage('Reading selected photo...');
+
+    // Yield one animation frame so React paints the studio loading screen immediately
+    await new Promise<void>((resolve) => {
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => window.setTimeout(resolve, 0));
+      } else {
+        window.setTimeout(resolve, 16);
+      }
+    });
+
+    if (jobIdRef.current !== currentJobId || abortController.signal.aborted) return;
 
     // Mobile watchdog: trigger stall warning if processing exceeds 28s
     watchdogTimerRef.current = window.setTimeout(() => {
@@ -225,8 +240,20 @@ export default function App() {
     }, 28000);
 
     try {
+      // Decode & downscale once cleanly with createImageBitmap + FileReader fallback
+      const maxDim = getMaxDimensionForDevice(quality);
+      const prepared = await prepareHighDetailImage(file, maxDim);
+
+      if (jobIdRef.current !== currentJobId || abortController.signal.aborted) {
+        URL.revokeObjectURL(prepared.previewUrl);
+        return;
+      }
+
+      replaceOriginalUrl(prepared.previewUrl);
+      setSourceBlob(prepared.blob);
+
       const result = await runBackgroundRemoval(
-        file,
+        prepared.blob,
         quality,
         (_stage, pct, detail) => {
           if (jobIdRef.current !== currentJobId) return;
@@ -261,7 +288,9 @@ export default function App() {
 
       setBanner({
         kind: 'success',
-        text: 'High-quality PNG cutout is ready. Send to Telegram chat or download now.',
+        text: isInsideTelegram
+          ? 'High-quality PNG cutout is ready. Tap "Send PNG to Chat" to receive it directly in Telegram.'
+          : 'High-quality PNG cutout is ready. Tap Download PNG to save it.',
       });
     } catch (err) {
       if (jobIdRef.current !== currentJobId) return;
@@ -278,6 +307,9 @@ export default function App() {
       }
 
       const msg = err instanceof Error && err.message ? err.message : 'Background removal failed.';
+      if (!originalUrlRef.current) {
+        setStudioActive(false);
+      }
       setBanner({
         kind: 'error',
         text: msg,
@@ -288,13 +320,16 @@ export default function App() {
         watchdogTimerRef.current = null;
       }
     }
-  }, []);
+  }, [isInsideTelegram]);
 
   const handleCancel = useCallback(() => {
     abortControllerRef.current?.abort();
     if (watchdogTimerRef.current !== null) {
       window.clearTimeout(watchdogTimerRef.current);
       watchdogTimerRef.current = null;
+    }
+    if (!originalUrlRef.current) {
+      setStudioActive(false);
     }
     setIsProcessing(false);
     setProgressPct(0);
@@ -383,6 +418,7 @@ export default function App() {
       window.clearTimeout(watchdogTimerRef.current);
       watchdogTimerRef.current = null;
     }
+    setStudioActive(false);
     setIsProcessing(false);
     setProgressPct(0);
     setStatusMessage('');
@@ -511,15 +547,26 @@ export default function App() {
           setSentToChat(true);
           setBanner({
             kind: 'success',
-            text: 'PNG cutout sent directly to your Telegram chat!',
+            text: 'PNG sent directly to your Telegram chat! Check your bot chat.',
           });
           return;
         }
 
-        console.warn('Telegram bot dispatch error:', delivery.error);
+        // If Telegram initData was available and bot delivery failed, show clear error directly
+        if (tg?.initData) {
+          setBanner({
+            kind: 'error',
+            text:
+              delivery.error ||
+              'Could not send PNG to chat. Please make sure you started the bot with /start and try again.',
+          });
+          return;
+        }
+
+        // Otherwise (opened from plain link without initData), fall through gracefully
         setBanner({
           kind: 'info',
-          text: delivery.error || 'Opening image preview to save or share...',
+          text: delivery.error || 'Opening share sheet to send PNG...',
         });
       }
 
@@ -637,7 +684,7 @@ export default function App() {
       <input
         ref={fileInputRef}
         type="file"
-        accept="image/png, image/jpeg, image/webp"
+        accept="image/*"
         onChange={handleFileChange}
         className="hidden"
         aria-label="Upload a photo"
@@ -668,7 +715,7 @@ export default function App() {
           hasResult ? 'pb-28 lg:pb-12' : 'pb-12'
         }`}
       >
-        {!originalUrl ? (
+        {!studioActive && !originalUrl ? (
           <div className="w-full space-y-10 sm:space-y-12">
             {/* Hero Title & Subtitle */}
             <div className="text-center max-w-xl mx-auto space-y-2.5">
@@ -957,22 +1004,10 @@ export default function App() {
                     </button>
                   )}
 
-                  <div className={`grid ${isInsideTelegram ? 'grid-cols-2' : 'grid-cols-1'} gap-2.5`}>
-                    {isInsideTelegram && (
-                      <button
-                        type="button"
-                        disabled={!hasResult}
-                        onClick={handleDownloadPng}
-                        className="min-h-[44px] px-3 py-2 rounded-xl bg-stone-950 hover:bg-stone-800 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
-                      >
-                        <Download className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                        Download
-                      </button>
-                    )}
-
+                  <div className="grid grid-cols-1 gap-2.5">
                     <button
                       type="button"
-                      disabled={!originalUrl && !isProcessing}
+                      disabled={!studioActive && !originalUrl && !isProcessing}
                       onClick={handleReset}
                       className="min-h-[44px] px-3 py-2 rounded-xl bg-stone-100 hover:bg-stone-200 text-stone-900 text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
                     >
@@ -995,31 +1030,27 @@ export default function App() {
         <div className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-stone-200 px-4 pt-2.5 pb-safe">
           <div className="flex items-center gap-2.5 max-w-md mx-auto">
             {isInsideTelegram ? (
-              <>
-                <button
-                  type="button"
-                  disabled={isSendingToChat}
-                  onClick={handleSendToChat}
-                  className="flex-1 min-h-[48px] px-4 py-2.5 rounded-xl bg-[#15803D] hover:bg-[#166534] text-white text-sm font-bold inline-flex items-center justify-center gap-2 whitespace-nowrap active:scale-[0.98] transition-transform disabled:opacity-60 cursor-pointer"
-                >
-                  {isSendingToChat ? (
-                    <Loader2 className="w-4 h-4 animate-spin shrink-0" aria-hidden="true" />
-                  ) : sentToChat ? (
-                    <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
-                  ) : (
-                    <Send className="w-4 h-4 shrink-0" aria-hidden="true" />
-                  )}
-                  <span>{sentToChat ? 'Sent to Chat' : 'Send PNG to Chat'}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={handleDownloadPng}
-                  aria-label="Download PNG"
-                  className="min-h-[48px] min-w-[48px] px-3 rounded-xl bg-stone-950 text-white inline-flex items-center justify-center active:scale-[0.98] transition-transform cursor-pointer"
-                >
-                  <Download className="w-5 h-5" aria-hidden="true" />
-                </button>
-              </>
+              <button
+                type="button"
+                disabled={isSendingToChat}
+                onClick={handleSendToChat}
+                className="flex-1 min-h-[48px] px-4 py-2.5 rounded-xl bg-[#15803D] hover:bg-[#166534] text-white text-sm font-bold inline-flex items-center justify-center gap-2 whitespace-nowrap active:scale-[0.98] transition-transform disabled:opacity-60 cursor-pointer"
+              >
+                {isSendingToChat ? (
+                  <Loader2 className="w-4 h-4 animate-spin shrink-0" aria-hidden="true" />
+                ) : sentToChat ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                ) : (
+                  <Send className="w-4 h-4 shrink-0" aria-hidden="true" />
+                )}
+                <span>
+                  {isSendingToChat
+                    ? 'Sending to Chat...'
+                    : sentToChat
+                      ? 'Sent to Chat! Send Again'
+                      : 'Send PNG to Chat'}
+                </span>
+              </button>
             ) : (
               <>
                 <button

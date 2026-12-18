@@ -139,7 +139,10 @@ export function getTelegramWebApp(): TelegramWebApp | null {
 
 export function isInsideTelegramContext(tg: TelegramWebApp | null): boolean {
   if (!tg) return false;
-  return Boolean(tg.initData && tg.initData.length > 0) || Boolean(tg.initDataUnsafe?.user?.id);
+  if (Boolean(tg.initData && tg.initData.length > 0) || Boolean(tg.initDataUnsafe?.user?.id)) {
+    return true;
+  }
+  return Boolean(tg.platform && tg.platform !== 'unknown');
 }
 
 export function getTelegramInitData(tg: TelegramWebApp | null = getTelegramWebApp()): string {
