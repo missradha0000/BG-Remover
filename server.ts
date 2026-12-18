@@ -116,12 +116,14 @@ async function startServer() {
   app.use(express.json({ limit: '16kb' }));
 
   app.get('/api/telegram-status', (_req, res) => {
-    const configured = Boolean(process.env.TELEGRAM_BOT_TOKEN?.trim());
+    const configured = Boolean(
+      (process.env.BOT_TOKEN || process.env.TELEGRAM_BOT_TOKEN)?.trim()
+    );
     res.json({ configured });
   });
 
   app.post('/api/verify-channel', async (req, res) => {
-    const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
+    const botToken = (process.env.BOT_TOKEN || process.env.TELEGRAM_BOT_TOKEN)?.trim();
     if (!botToken) {
       res.json({
         ok: true,

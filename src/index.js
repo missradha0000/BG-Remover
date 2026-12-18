@@ -24,6 +24,14 @@ function getWebAppUrl(env) {
   return configured || DEFAULT_WEBAPP_URL;
 }
 
+function getBotToken(env) {
+  return (
+    (typeof env?.BOT_TOKEN === 'string' && env.BOT_TOKEN.trim()) ||
+    (typeof process !== 'undefined' && typeof process.env?.BOT_TOKEN === 'string' && process.env.BOT_TOKEN.trim()) ||
+    ''
+  );
+}
+
 function getAllowedOrigin(request, env) {
   const origin = request.headers.get('Origin') || '';
   if (!origin) return null;
@@ -216,7 +224,7 @@ function sanitizePngFileName(rawName) {
 }
 
 async function relayAdminReply(post, env) {
-  const token = env.BOT_TOKEN;
+  const token = getBotToken(env);
   const adminChannelId = String(env.ADMIN_CHANNEL_ID || '');
   const adminUserId = String(env.ADMIN_USER_ID || '');
 
@@ -257,7 +265,7 @@ async function relayAdminReply(post, env) {
 }
 
 async function handleCallbackQuery(cq, env) {
-  const token = env.BOT_TOKEN;
+  const token = getBotToken(env);
   const chatId = cq.message?.chat?.id;
   await tgApi(token, 'answerCallbackQuery', { callback_query_id: cq.id });
   if (!chatId) return;
@@ -272,7 +280,7 @@ async function handleCallbackQuery(cq, env) {
 }
 
 async function handleMessage(msg, env) {
-  const token = env.BOT_TOKEN;
+  const token = getBotToken(env);
   const chatId = msg.chat?.id;
   if (!chatId) return;
 
@@ -349,7 +357,7 @@ async function handleMessage(msg, env) {
 }
 
 async function handleVerifyChannelRequest(request, env) {
-  const token = (env.BOT_TOKEN || '').trim();
+  const token = getBotToken(env);
   if (!token) {
     return jsonResponse({ ok: false, joined: false, error: 'BOT_TOKEN is not configured.' }, 503, request, env);
   }
@@ -489,7 +497,7 @@ async function handleDownloadFile(request, env) {
 }
 
 async function handleSendPngRequest(request, env) {
-  const token = (env.BOT_TOKEN || '').trim();
+  const token = getBotToken(env);
   if (!token) {
     return jsonResponse({ ok: false, error: 'BOT_TOKEN is not configured.' }, 503, request, env);
   }
@@ -581,7 +589,7 @@ export default {
     if (request.method === 'GET') {
       if (url.pathname === '/status' || url.pathname === '/api/telegram-status') {
         return jsonResponse(
-          { ok: true, configured: Boolean(env?.BOT_TOKEN?.trim()) },
+          { ok: true, configured: Boolean(getBotToken(env)) },
           200,
           request,
           env
@@ -627,7 +635,8 @@ export default {
     }
 
     // Telegram Bot webhook handler
-    if (!env?.BOT_TOKEN) {
+    const botToken = getBotToken(env);
+    if (!botToken) {
       return new Response(JSON.stringify({ ok: false, error: 'BOT_TOKEN missing' }), {
         status: 500,
         headers: { 'Content-Type': 'application/json' },
