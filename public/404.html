@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Redirecting — Tveezal BG</title>
+    <script>
+      // Single-Page Application redirect for GitHub Pages
+      var path = window.location.pathname;
+      var repo = '/BG-Remover/';
+      if (!path.startsWith(repo)) {
+        window.location.replace(repo + window.location.search + window.location.hash);
+      } else {
+        window.location.replace(repo);
+      }
+    </script>
+  </head>
+  <body style="background:#FDE047;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;">
+    <p style="font-weight:bold;color:#1c1917;">Loading Tveezal BG...</p>
+  </body>
+</html>

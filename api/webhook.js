@@ -1,4 +1,4 @@
-const WEBAPP_DEFAULT_URL = "https://missradha0000.github.io/BG-Remover";
+const WEBAPP_DEFAULT_URL = "https://missradha0000.github.io/BG-Remover/";
 const CHANNEL_URL = "https://t.me/emotch";
 
 const userModes = new Map();

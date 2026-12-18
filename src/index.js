@@ -1,4 +1,4 @@
-const DEFAULT_WEBAPP_URL = 'https://missradha0000.github.io/BG-Remover';
+const DEFAULT_WEBAPP_URL = 'https://missradha0000.github.io/BG-Remover/';
 const OFFICIAL_CHANNEL_URL = 'https://t.me/emotch';
 const REQUIRED_CHANNEL_HANDLE = '@emotch';
 const MAX_PNG_BYTES = 15 * 1024 * 1024;

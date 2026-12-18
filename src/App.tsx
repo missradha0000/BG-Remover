@@ -620,13 +620,19 @@ export default function App() {
           : 'PNG downloaded! You can attach it in your Telegram chat.',
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Could not prepare PNG for chat.';
-      if (tg && typeof tg.showAlert === 'function') {
-        tg.showAlert(msg);
+      console.warn('Send to chat error, opening fallback save modal:', err);
+      if (cutoutBlob) {
+        if (saveModalUrlRef.current) {
+          URL.revokeObjectURL(saveModalUrlRef.current);
+        }
+        const fallbackUrl = URL.createObjectURL(cutoutBlob);
+        setSaveModalUrl(fallbackUrl);
+        setSaveModalBlob(cutoutBlob);
+        setSaveModalOpen(true);
       }
       setBanner({
-        kind: 'error',
-        text: msg,
+        kind: 'info',
+        text: 'Save or copy the image below to share in your Telegram chat.',
       });
     } finally {
       setIsSendingToChat(false);

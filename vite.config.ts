@@ -4,12 +4,16 @@ import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
 
-export default defineConfig(() => {
-  const isGitHubActions = process.env.GITHUB_ACTIONS === 'true';
+export default defineConfig(({ command }) => {
+  // In dev mode (vite serve), use '/' for localhost.
+  // In production builds (vite build), ALWAYS use '/BG-Remover/' so GitHub Pages
+  // (https://missradha0000.github.io/BG-Remover/) never fails with 404 on assets.
   const repoName = process.env.GITHUB_REPOSITORY
     ? `/${process.env.GITHUB_REPOSITORY.split('/')[1]}/`
     : '/BG-Remover/';
-  const basePath = isGitHubActions ? repoName : './';
+  const basePath = command === 'build' || process.env.NODE_ENV === 'production'
+    ? repoName
+    : '/';
 
   return {
     base: basePath,
