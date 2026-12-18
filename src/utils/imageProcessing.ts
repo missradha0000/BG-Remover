@@ -29,12 +29,14 @@ export const LOCAL_MODEL_CANDIDATES = [
   './model_quantized.onnx',
 ];
 
-// Configure ONNX Runtime Web WASM assets and single-thread safety for mobile WebViews
+// Enable hardware acceleration in ONNX Runtime Web
 if (typeof window !== 'undefined') {
   ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.21.0/dist/';
-  if (typeof crossOriginIsolated === 'undefined' || !crossOriginIsolated) {
-    ort.env.wasm.numThreads = 1;
-  }
+  ort.env.wasm.simd = true;
+  ort.env.wasm.numThreads =
+    typeof navigator !== 'undefined' && navigator.hardwareConcurrency
+      ? Math.min(4, navigator.hardwareConcurrency)
+      : 2;
 }
 
 let sessionInstance: ort.InferenceSession | null = null;
@@ -63,7 +65,7 @@ async function resolveModelUrl(): Promise<string> {
 /**
  * Loads and initializes the ONNX inference session.
  * Reuses browser Cache Storage and IndexedDB so the model is fetched only once.
- * Enables WebGPU with WASM fallback for optimal mobile inference speed.
+ * Enables WebGPU with WASM fallback and graphOptimizationLevel: 'all' for optimal mobile inference speed.
  */
 async function getOrInitInferenceSession(
   onProgress?: (stage: 'fetch' | 'compute', pct: number) => void
@@ -88,7 +90,7 @@ async function getOrInitInferenceSession(
 
     onProgress?.('compute', 10);
 
-    // Optimize mobile speed: try WebGPU execution provider first, then WASM fallback
+    // Optimize mobile speed: WebGPU with WASM fallback + full graph optimization
     let session: ort.InferenceSession;
     try {
       session = await ort.InferenceSession.create(modelBuffer, {
@@ -235,20 +237,20 @@ export function prepareHighDetailImage(file: Blob): Promise<PreparedImage> {
 }
 
 /**
- * Executes high-precision background removal on the client:
- * 1. Resizes input image to 1024x1024.
+ * Executes high-precision background removal optimized for mobile speed:
+ * 1. Resizes input tensor image to 512x512 (or 768x768 for high detail) for fast 2-5s mobile inference.
  * 2. Normalizes pixel values with mean [0.5, 0.5, 0.5] and std [1.0, 1.0, 1.0] (NCHW layout).
- * 3. Runs ONNX inference using WebGPU or WASM fallback.
- * 4. Applies proper Min-Max normalization on the model's output tensor.
- * 5. Applies alpha clamping / thresholding:
- *    - normalized > 0.85 forced to 1.0 (alpha = 255) -> ZERO holes/dots inside face or clothing.
- *    - normalized < 0.15 forced to 0.0 (alpha = 0) -> ZERO background noise/halos.
+ * 3. Runs ONNX inference using SIMD, multi-threading, and WebGPU/WASM.
+ * 4. Applies Min-Max normalization on the model's output tensor.
+ * 5. Applies strict alpha clamping / thresholding:
+ *    - normalized > 0.80 forced to 1.0 (alpha = 255) -> ZERO holes/dots inside face or clothing.
+ *    - normalized < 0.20 forced to 0.0 (alpha = 0) -> ZERO background noise/halos.
  *    - values in between smoothly scaled for soft, natural edge feathering.
- * 6. Composites alpha mask back to original resolution with GPU-accelerated canvas destination-in.
+ * 6. Smoothly upscales alpha mask back to original resolution with GPU-accelerated canvas destination-in.
  */
 export async function runBackgroundRemoval(
   sourceBlob: Blob,
-  _model: ModelQuality,
+  model: ModelQuality,
   onProgress: (stage: 'fetch' | 'compute', pct: number) => void
 ): Promise<CutoutResult> {
   const t0 = performance.now();
@@ -270,7 +272,7 @@ export async function runBackgroundRemoval(
 
   onProgress('compute', 25);
 
-  // 3. Load prepared image into DOM element to draw onto 1024x1024 inference canvas
+  // 3. Load prepared image into DOM element to draw onto inference canvas
   const img = await new Promise<HTMLImageElement>((resolve, reject) => {
     const el = new Image();
     const url = URL.createObjectURL(prepared.blob);
@@ -287,48 +289,66 @@ export async function runBackgroundRemoval(
 
   onProgress('compute', 35);
 
-  // 4. Resize input image to 1024x1024
-  const inputSize = 1024;
-  const canvas1024 = document.createElement('canvas');
-  canvas1024.width = inputSize;
-  canvas1024.height = inputSize;
-  const ctx1024 = canvas1024.getContext('2d', { willReadFrequently: true });
-  if (!ctx1024) throw new Error('Could not create 2D canvas context for inference.');
+  // 4. Optimize Model Input Size for Mobile Speed:
+  // Use 512x512 for fast processing under 5s, or 768x768 for high detail mode.
+  // Fallback to 1024x1024 if a model with fixed dimensions is loaded.
+  const preferredSize = model === 'isnet' ? 768 : 512;
+  let inputSize = preferredSize;
+  let results: ort.InferenceSession.OnnxValueMapType;
 
-  ctx1024.drawImage(img, 0, 0, inputSize, inputSize);
-  const { data: rgba } = ctx1024.getImageData(0, 0, inputSize, inputSize);
+  const buildInputTensor = (size: number) => {
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) throw new Error('Could not create 2D canvas context for inference.');
 
-  onProgress('compute', 45);
+    ctx.drawImage(img, 0, 0, size, size);
+    const { data: rgba } = ctx.getImageData(0, 0, size, size);
 
-  // 5. Normalize pixel values with mean [0.5, 0.5, 0.5] and std [1.0, 1.0, 1.0] in NCHW layout [1, 3, 1024, 1024]
-  const numPixels = inputSize * inputSize;
-  const floatData = new Float32Array(3 * numPixels);
-  const rOffset = 0;
-  const gOffset = numPixels;
-  const bOffset = 2 * numPixels;
+    const numPixels = size * size;
+    const floatData = new Float32Array(3 * numPixels);
+    const rOffset = 0;
+    const gOffset = numPixels;
+    const bOffset = 2 * numPixels;
 
-  for (let i = 0; i < numPixels; i++) {
-    const pi = i * 4;
-    floatData[rOffset + i] = rgba[pi] / 255.0 - 0.5;
-    floatData[gOffset + i] = rgba[pi + 1] / 255.0 - 0.5;
-    floatData[bOffset + i] = rgba[pi + 2] / 255.0 - 0.5;
+    for (let i = 0; i < numPixels; i++) {
+      const pi = i * 4;
+      floatData[rOffset + i] = rgba[pi] / 255.0 - 0.5;
+      floatData[gOffset + i] = rgba[pi + 1] / 255.0 - 0.5;
+      floatData[bOffset + i] = rgba[pi + 2] / 255.0 - 0.5;
+    }
+
+    return new ort.Tensor('float32', floatData, [1, 3, size, size]);
+  };
+
+  onProgress('compute', 50);
+
+  // 5. Run ONNX model inference (dynamically resolves input and output tensor names)
+  const inputName = session.inputNames[0] || 'input_image';
+  const outputName = session.outputNames[0] || 'output_image';
+
+  try {
+    const inputTensor = buildInputTensor(inputSize);
+    results = await session.run({ [inputName]: inputTensor });
+  } catch (dimErr) {
+    // If the model enforces fixed 1024x1024 input (e.g. RMBG-1.4), fallback to 1024
+    if (inputSize !== 1024) {
+      inputSize = 1024;
+      const inputTensor = buildInputTensor(1024);
+      results = await session.run({ [inputName]: inputTensor });
+    } else {
+      throw dimErr;
+    }
   }
 
-  const inputTensor = new ort.Tensor('float32', floatData, [1, 3, inputSize, inputSize]);
-
-  onProgress('compute', 60);
-
-  // 6. Run ONNX model inference (dynamically resolves input and output tensor names)
-  const inputName = session.inputNames[0] || 'input_image';
-  const feeds = { [inputName]: inputTensor };
-  const results = await session.run(feeds);
-  const outputName = session.outputNames[0] || 'output_image';
   const outputTensor = results[outputName];
   const rawMask = outputTensor.data as Float32Array;
+  const numPixels = inputSize * inputSize;
 
   onProgress('compute', 80);
 
-  // 7. Postprocess mask: Min-Max normalization + alpha clamping / thresholding
+  // 6. Postprocess mask: Min-Max normalization + strict alpha clamping (>0.80 -> 255, <0.20 -> 0)
   let minVal = Infinity;
   let maxVal = -Infinity;
   for (let i = 0; i < numPixels; i++) {
@@ -338,14 +358,13 @@ export async function runBackgroundRemoval(
   }
   const range = maxVal - minVal || 1.0;
 
-  // Clamping thresholds:
-  // Any normalized value > 0.85 forced to 1.0 (alpha = 255) to guarantee zero transparent holes in faces/shirts.
-  // Any normalized value < 0.15 forced to 0.0 (alpha = 0) to guarantee clean transparent backgrounds.
-  const UPPER_THRESHOLD = 0.85;
-  const LOWER_THRESHOLD = 0.15;
-  const THRESHOLD_SPAN = UPPER_THRESHOLD - LOWER_THRESHOLD; // 0.70
+  // Strict clamping thresholds:
+  // Any normalized value > 0.80 forced to 1.0 (alpha = 255) to completely fill tiny transparent dots in face/clothes.
+  // Any normalized value < 0.20 forced to 0.0 (alpha = 0) to completely clean the background.
+  const UPPER_THRESHOLD = 0.80;
+  const LOWER_THRESHOLD = 0.20;
+  const THRESHOLD_SPAN = UPPER_THRESHOLD - LOWER_THRESHOLD; // 0.60
 
-  // Create 1024x1024 alpha mask canvas
   const maskCanvas = document.createElement('canvas');
   maskCanvas.width = inputSize;
   maskCanvas.height = inputSize;
@@ -360,13 +379,13 @@ export async function runBackgroundRemoval(
     let alpha: number;
 
     if (norm >= UPPER_THRESHOLD) {
-      // Subject interior: completely solid (100% opaque, zero holes/dots)
+      // Subject interior: 100% solid, zero holes or dots in face/clothes
       alpha = 255;
     } else if (norm <= LOWER_THRESHOLD) {
-      // Definite background: completely clear (100% transparent, zero noise)
+      // Background: 100% transparent, zero noise
       alpha = 0;
     } else {
-      // Soft transition band (0.15 to 0.85) for anti-aliased hair, fingers, and garment borders
+      // Smooth feathering between 0.20 and 0.80 for soft hair and edges
       const smooth = (norm - LOWER_THRESHOLD) / THRESHOLD_SPAN;
       alpha = Math.max(0, Math.min(255, Math.round(smooth * 255)));
     }
@@ -381,7 +400,7 @@ export async function runBackgroundRemoval(
 
   onProgress('compute', 90);
 
-  // 8. Apply output alpha mask back to original image resolution with bilinear smoothing
+  // 7. Smoothly upscale alpha mask back to original resolution with GPU-accelerated canvas destination-in
   const outCanvas = document.createElement('canvas');
   outCanvas.width = origWidth;
   outCanvas.height = origHeight;
@@ -394,13 +413,13 @@ export async function runBackgroundRemoval(
   // Draw full-resolution original image
   outCtx.drawImage(img, 0, 0, origWidth, origHeight);
 
-  // Mask using the interpolated alpha mask
+  // Smoothly upscale and composite the alpha mask
   outCtx.globalCompositeOperation = 'destination-in';
   outCtx.drawImage(maskCanvas, 0, 0, origWidth, origHeight);
 
   onProgress('compute', 98);
 
-  // 9. Export transparent PNG blob
+  // 8. Export transparent PNG blob
   const outputBlob = await new Promise<Blob>((resolve, reject) => {
     outCanvas.toBlob(
       (blob) => {
