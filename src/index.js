@@ -43,15 +43,18 @@ function getAllowedOrigin(request, env) {
   return allowed.has(origin) ? origin : null;
 }
 
-function corsHeaders(request, _env) {
-  const origin = request.headers.get('Origin') || '*';
-  return {
-    'Access-Control-Allow-Origin': origin === 'null' ? '*' : origin,
+function corsHeaders(request, env) {
+  const origin = getAllowedOrigin(request, env);
+  const headers = {
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, X-Requested-With, Authorization',
     'Access-Control-Max-Age': '86400',
     Vary: 'Origin',
   };
+  if (origin) {
+    headers['Access-Control-Allow-Origin'] = origin;
+  }
+  return headers;
 }
 
 function jsonResponse(data, status, request, env) {
@@ -400,19 +403,7 @@ async function handleVerifyChannelRequest(request, env) {
   return jsonResponse({ ok: true, joined: true }, 200, request, env);
 }
 
-const tempDownloadFiles = new Map();
-
-function cleanTempFiles() {
-  const now = Date.now();
-  for (const [key, val] of tempDownloadFiles.entries()) {
-    if (val.expires < now) {
-      tempDownloadFiles.delete(key);
-    }
-  }
-}
-
 async function handlePrepareDownload(request, env) {
-  cleanTempFiles();
   const form = await request.formData().catch(() => null);
   if (!form) {
     return jsonResponse({ ok: false, error: 'Invalid form upload.' }, 400, request, env);
@@ -428,37 +419,72 @@ async function handlePrepareDownload(request, env) {
     return jsonResponse({ ok: false, error: 'File exceeds 15 MB limit.' }, 400, request, env);
   }
 
-  const token = crypto.randomUUID();
-  tempDownloadFiles.set(token, {
-    bytes,
-    contentType: 'image/png',
-    fileName: 'removed-bg.png',
-    expires: Date.now() + 10 * 60 * 1000,
-  });
+  if (file.type !== 'image/png' || !isValidPngBytes(bytes)) {
+    return jsonResponse({ ok: false, error: 'Only valid PNG image files are accepted.' }, 400, request, env);
+  }
 
+  const token = crypto.randomUUID();
   const reqUrl = new URL(request.url);
   const downloadUrl = `${reqUrl.origin}/api/download-file?token=${token}`;
+
+  // Store in Cloudflare Cache API (caches.default) with 10-minute TTL (Cache-Control: public, max-age=600)
+  // keyed by the generated download URL to prevent 404s across Worker isolates.
+  const cacheResponse = new Response(bytes, {
+    status: 200,
+    headers: {
+      'Content-Type': 'image/png',
+      'Content-Disposition': 'attachment; filename="removed-bg.png"',
+      'Content-Length': String(bytes.byteLength),
+      'Cache-Control': 'public, max-age=600',
+    },
+  });
+
+  const cache = typeof caches !== 'undefined' && caches.default ? caches.default : null;
+  if (cache) {
+    await cache.put(downloadUrl, cacheResponse);
+  }
+
   return jsonResponse({ ok: true, downloadUrl, fileName: 'removed-bg.png' }, 200, request, env);
 }
 
-function handleDownloadFile(request, env) {
-  cleanTempFiles();
+async function handleDownloadFile(request, env) {
   const url = new URL(request.url);
   const token = url.searchParams.get('token') || '';
-  const item = tempDownloadFiles.get(token);
-  if (!item || item.expires < Date.now()) {
-    return new Response('File expired or not found.', { status: 404 });
+  if (!token) {
+    return new Response('File token missing.', {
+      status: 400,
+      headers: corsHeaders(request, env),
+    });
   }
 
-  return new Response(item.bytes, {
+  const canonicalUrl = `${url.origin}/api/download-file?token=${token}`;
+  let match = null;
+
+  const cache = typeof caches !== 'undefined' && caches.default ? caches.default : null;
+  if (cache) {
+    match = await cache.match(canonicalUrl);
+    if (!match) {
+      match = await cache.match(request.url);
+    }
+  }
+
+  if (!match) {
+    return new Response('Download link expired or not found.', {
+      status: 404,
+      headers: corsHeaders(request, env),
+    });
+  }
+
+  const headers = new Headers(match.headers);
+  const cors = corsHeaders(request, env);
+  for (const [k, v] of Object.entries(cors)) {
+    headers.set(k, v);
+  }
+  headers.set('Content-Disposition', 'attachment; filename="removed-bg.png"');
+
+  return new Response(match.body, {
     status: 200,
-    headers: {
-      'Content-Type': item.contentType,
-      'Content-Disposition': `attachment; filename="${item.fileName}"`,
-      'Content-Length': String(item.bytes.byteLength),
-      'Cache-Control': 'no-store',
-      ...corsHeaders(request, env),
-    },
+    headers,
   });
 }
 
@@ -473,27 +499,30 @@ async function handleSendPngRequest(request, env) {
     return jsonResponse({ ok: false, error: 'Invalid multipart upload.' }, 400, request, env);
   }
 
-  const initData = typeof form.get('initData') === 'string' ? String(form.get('initData')) : '';
-  const rawChatId = typeof form.get('chat_id') === 'string'
-    ? String(form.get('chat_id')).trim()
-    : typeof form.get('userId') === 'string'
-      ? String(form.get('userId')).trim()
-      : '';
-
-  let targetChatId = rawChatId;
-
-  if (initData) {
-    const verified = await verifyTelegramInitData(initData, token);
-    if (verified.valid && verified.user?.id) {
-      targetChatId = String(verified.user.id);
-    } else if (!targetChatId) {
-      return jsonResponse({ ok: false, error: verified.reason }, 401, request, env);
-    }
+  // Strictly require and verify Telegram WebApp initData HMAC-SHA256 signature
+  const initData = typeof form.get('initData') === 'string' ? String(form.get('initData')).trim() : '';
+  if (!initData) {
+    return jsonResponse(
+      { ok: false, error: 'Telegram WebApp initData is required for authentication.' },
+      401,
+      request,
+      env
+    );
   }
 
-  if (!targetChatId || !/^-?\d+$/.test(targetChatId)) {
-    return jsonResponse({ ok: false, error: 'Valid Telegram chat_id is required.' }, 400, request, env);
+  const verified = await verifyTelegramInitData(initData, token);
+  if (!verified.valid || !verified.user?.id) {
+    return jsonResponse(
+      { ok: false, error: verified.reason || 'Telegram initData verification failed.' },
+      401,
+      request,
+      env
+    );
   }
+
+  // Strictly use the verified user ID from the cryptographic HMAC-SHA256 signature
+  // (Reject unverified rawChatId fallbacks so no external caller can spoof a chat_id)
+  const targetChatId = String(verified.user.id);
 
   const file = form.get('document');
   if (!file || typeof file === 'string') {
@@ -559,7 +588,7 @@ export default {
         );
       }
       if (url.pathname === '/download-file' || url.pathname === '/api/download-file') {
-        return handleDownloadFile(request, env);
+        return await handleDownloadFile(request, env);
       }
       return new Response('Twiggy BG Cloudflare Worker is active.', {
         status: 200,
