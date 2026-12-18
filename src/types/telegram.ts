@@ -12,6 +12,8 @@ export interface TelegramWebApp {
   close?: () => void;
   sendData?: (data: string) => void;
   openTelegramLink?: (url: string) => void;
+  showAlert?: (message: string, callback?: () => void) => void;
+  downloadFile?: (params: { url: string; file_name: string }) => void;
   initData?: string;
   initDataUnsafe?: {
     user?: TelegramWebAppUser;

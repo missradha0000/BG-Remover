@@ -402,6 +402,68 @@ async function handleVerifyChannelRequest(request, env) {
   return jsonResponse({ ok: true, joined: true }, 200, request, env);
 }
 
+const tempDownloadFiles = new Map();
+
+function cleanTempFiles() {
+  const now = Date.now();
+  for (const [key, val] of tempDownloadFiles.entries()) {
+    if (val.expires < now) {
+      tempDownloadFiles.delete(key);
+    }
+  }
+}
+
+async function handlePrepareDownload(request, env) {
+  cleanTempFiles();
+  const form = await request.formData().catch(() => null);
+  if (!form) {
+    return jsonResponse({ ok: false, error: 'Invalid form upload.' }, 400, request, env);
+  }
+
+  const file = form.get('document');
+  if (!file || typeof file === 'string') {
+    return jsonResponse({ ok: false, error: 'Missing document file.' }, 400, request, env);
+  }
+
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (bytes.length === 0 || bytes.length > MAX_PNG_BYTES) {
+    return jsonResponse({ ok: false, error: 'File exceeds 15 MB limit.' }, 400, request, env);
+  }
+
+  const token = crypto.randomUUID();
+  tempDownloadFiles.set(token, {
+    bytes,
+    contentType: 'image/png',
+    fileName: 'removed-bg.png',
+    expires: Date.now() + 10 * 60 * 1000,
+  });
+
+  const reqUrl = new URL(request.url);
+  const downloadUrl = `${reqUrl.origin}/api/download-file?token=${token}`;
+  return jsonResponse({ ok: true, downloadUrl, fileName: 'removed-bg.png' }, 200, request, env);
+}
+
+function handleDownloadFile(request, env) {
+  cleanTempFiles();
+  const url = new URL(request.url);
+  const token = url.searchParams.get('token') || '';
+  const item = tempDownloadFiles.get(token);
+  if (!item || item.expires < Date.now()) {
+    return new Response('File expired or not found.', { status: 404 });
+  }
+
+  return new Response(item.bytes, {
+    status: 200,
+    headers: {
+      'Content-Type': item.contentType,
+      'Content-Disposition': `attachment; filename="${item.fileName}"`,
+      'Content-Length': String(item.bytes.byteLength),
+      'Cache-Control': 'no-store',
+      ...corsHeaders(request, env),
+    },
+  });
+}
+
 async function handleSendPngRequest(request, env) {
   const token = (env.BOT_TOKEN || '').trim();
   if (!token) {
@@ -414,9 +476,25 @@ async function handleSendPngRequest(request, env) {
   }
 
   const initData = typeof form.get('initData') === 'string' ? String(form.get('initData')) : '';
-  const verified = await verifyTelegramInitData(initData, token);
-  if (!verified.valid) {
-    return jsonResponse({ ok: false, error: verified.reason }, 401, request, env);
+  const rawChatId = typeof form.get('chat_id') === 'string'
+    ? String(form.get('chat_id')).trim()
+    : typeof form.get('userId') === 'string'
+      ? String(form.get('userId')).trim()
+      : '';
+
+  let targetChatId = rawChatId;
+
+  if (initData) {
+    const verified = await verifyTelegramInitData(initData, token);
+    if (verified.valid && verified.user?.id) {
+      targetChatId = String(verified.user.id);
+    } else if (!targetChatId) {
+      return jsonResponse({ ok: false, error: verified.reason }, 401, request, env);
+    }
+  }
+
+  if (!targetChatId || !/^-?\d+$/.test(targetChatId)) {
+    return jsonResponse({ ok: false, error: 'Valid Telegram chat_id is required.' }, 400, request, env);
   }
 
   const file = form.get('document');
@@ -436,10 +514,10 @@ async function handleSendPngRequest(request, env) {
   const rawBrand = form.get('brandName');
   const brandName =
     typeof rawBrand === 'string' && rawBrand.trim() ? rawBrand.trim().slice(0, 60) : 'Twiggy BG';
-  const safeFileName = sanitizePngFileName(file.name);
+  const safeFileName = 'removed-bg.png';
 
   const tgForm = new FormData();
-  tgForm.append('chat_id', String(verified.user.id));
+  tgForm.append('chat_id', targetChatId);
   tgForm.append('caption', `${brandName} — High-Quality Transparent PNG Cutout`);
   tgForm.append('document', new Blob([bytes], { type: 'image/png' }), safeFileName);
 
@@ -452,7 +530,9 @@ async function handleSendPngRequest(request, env) {
     return jsonResponse(
       {
         ok: false,
-        error: 'Could not send PNG to Telegram chat. Make sure you started the bot with /start.',
+        error:
+          tgJson?.description ||
+          'Could not send PNG to Telegram chat. Make sure you started the bot with /start.',
       },
       502,
       request,
@@ -480,6 +560,9 @@ export default {
           env
         );
       }
+      if (url.pathname === '/download-file' || url.pathname === '/api/download-file') {
+        return handleDownloadFile(request, env);
+      }
       return new Response('Twiggy BG Cloudflare Worker is active.', {
         status: 200,
         headers: { 'Content-Type': 'text/plain; charset=utf-8' },
@@ -495,8 +578,17 @@ export default {
       return handleVerifyChannelRequest(request, env);
     }
 
-    if (url.pathname === '/send-png' || url.pathname === '/api/send-png') {
+    if (
+      url.pathname === '/send-to-chat' ||
+      url.pathname === '/api/send-to-chat' ||
+      url.pathname === '/send-png' ||
+      url.pathname === '/api/send-png'
+    ) {
       return handleSendPngRequest(request, env);
+    }
+
+    if (url.pathname === '/prepare-download' || url.pathname === '/api/prepare-download') {
+      return handlePrepareDownload(request, env);
     }
 
     // Telegram Bot webhook handler

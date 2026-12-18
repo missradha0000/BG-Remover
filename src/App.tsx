@@ -316,7 +316,37 @@ export default function App() {
   const handleDownloadPng = async () => {
     if (!cutoutBlob) return;
     try {
+      const tg = getTelegramWebApp();
       const exportBlob = await exportPngWithBackdrop(cutoutBlob, backdrop);
+      const fileName = 'removed-bg.png';
+
+      // 1. If inside Telegram WebApp, request native download via Telegram.WebApp.downloadFile
+      if (tg && typeof tg.downloadFile === 'function' && isInsideTelegramContext(tg)) {
+        try {
+          const form = new FormData();
+          form.append('document', exportBlob, fileName);
+          const res = await fetch(`${getApiBaseUrl()}/api/prepare-download`, {
+            method: 'POST',
+            body: form,
+          });
+          const data = (await res.json().catch(() => null)) as
+            | { ok?: boolean; downloadUrl?: string; error?: string }
+            | null;
+
+          if (res.ok && data?.ok && data?.downloadUrl) {
+            tg.downloadFile({ url: data.downloadUrl, file_name: fileName });
+            setBanner({
+              kind: 'success',
+              text: 'Download started in Telegram!',
+            });
+            return;
+          }
+        } catch {
+          // Fall through to browser download fallback
+        }
+      }
+
+      // 2. Browser fallback using anchor element
       const downloadUrl = URL.createObjectURL(exportBlob);
       const link = document.createElement('a');
       link.href = downloadUrl;
@@ -325,16 +355,44 @@ export default function App() {
       link.click();
       document.body.removeChild(link);
       window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 1500);
+
+      setBanner({
+        kind: 'success',
+        text: 'PNG downloaded successfully!',
+      });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : 'PNG download failed.';
+      const tg = getTelegramWebApp();
+      if (tg && typeof tg.showAlert === 'function') {
+        tg.showAlert(msg);
+      }
       setBanner({
         kind: 'error',
-        text: err instanceof Error ? err.message : 'PNG download failed.',
+        text: msg,
       });
     }
   };
 
   const handleSendToChat = async () => {
     if (!cutoutBlob || isSendingToChat) return;
+
+    const tg = getTelegramWebApp();
+    const userId = tg?.initDataUnsafe?.user?.id ?? null;
+    const initData = tg?.initData ?? '';
+
+    // Verify chat_id before attempting transmission
+    if (!userId) {
+      const errorMsg =
+        'Telegram user ID not found. Please open this Mini App from your Telegram bot chat.';
+      if (tg && typeof tg.showAlert === 'function') {
+        tg.showAlert(errorMsg);
+      }
+      setBanner({
+        kind: 'error',
+        text: errorMsg,
+      });
+      return;
+    }
 
     setIsSendingToChat(true);
     setBanner({
@@ -343,99 +401,56 @@ export default function App() {
     });
 
     try {
-      const tg = getTelegramWebApp();
       const exportBlob = await exportPngWithBackdrop(cutoutBlob, backdrop);
-      const fileName = buildCutoutFileName(SITE_BRAND_NAME, backdrop);
-      const initData = tg?.initData ?? '';
-      const userId = tg?.initDataUnsafe?.user?.id ?? null;
+      const fileName = 'removed-bg.png';
 
-      if (SEND_TO_CHAT_ENDPOINT.trim()) {
-        const validation = validateEndpointUrl(SEND_TO_CHAT_ENDPOINT);
-        if (!validation.valid) {
-          throw new Error(validation.reason ?? 'Bot delivery endpoint is invalid.');
+      const formData = new FormData();
+      formData.append('document', exportBlob, fileName);
+      formData.append('chat_id', String(userId));
+      formData.append('userId', String(userId));
+      formData.append('initData', initData);
+      formData.append('brandName', SITE_BRAND_NAME);
+
+      const targetEndpoint =
+        SEND_TO_CHAT_ENDPOINT.trim() || `${getApiBaseUrl()}/api/send-to-chat`;
+
+      const res = await fetch(targetEndpoint, {
+        method: 'POST',
+        body: formData,
+      });
+
+      const payload = (await res.json().catch(() => null)) as
+        | { ok?: boolean; error?: string }
+        | null;
+
+      if (!res.ok || !payload?.ok) {
+        const errorMsg =
+          payload?.error ||
+          `Failed to deliver PNG to your Telegram chat (HTTP ${res.status}). Ensure you started the bot with /start.`;
+        if (tg && typeof tg.showAlert === 'function') {
+          tg.showAlert(errorMsg);
         }
-        const formData = new FormData();
-        formData.append('initData', initData);
-        if (userId) formData.append('userId', String(userId));
-        formData.append('brandName', SITE_BRAND_NAME);
-        formData.append('document', exportBlob, fileName);
-
-        const res = await fetch(SEND_TO_CHAT_ENDPOINT, {
-          method: 'POST',
-          body: formData,
-        });
-
-        if (!res.ok) {
-          throw new Error('Could not send PNG to Telegram chat.');
-        }
-
-        setSentToChat(true);
         setBanner({
-          kind: 'success',
-          text: 'PNG file sent to your Telegram chat!',
-        });
-        if (tg && typeof tg.close === 'function' && isInsideTelegramContext(tg)) {
-          window.setTimeout(() => tg.close?.(), 900);
-        }
-        return;
-      }
-
-      if (initData && serverBotConfigured !== false) {
-        const formData = new FormData();
-        formData.append('initData', initData);
-        formData.append('brandName', SITE_BRAND_NAME);
-        formData.append('document', exportBlob, fileName);
-
-        const res = await fetch(`${getApiBaseUrl()}/api/send-png`, {
-          method: 'POST',
-          body: formData,
-        });
-
-        const payload = (await res.json().catch(() => null)) as
-          | { ok?: boolean; error?: string }
-          | null;
-
-        if (res.ok && payload?.ok) {
-          setSentToChat(true);
-          setBanner({
-            kind: 'success',
-            text: 'PNG file sent to your Telegram chat!',
-          });
-          if (tg && typeof tg.close === 'function') {
-            window.setTimeout(() => tg.close?.(), 900);
-          }
-          return;
-        }
-
-        throw new Error(payload?.error || 'Could not send PNG to Telegram chat.');
-      }
-
-      if (tg && typeof tg.sendData === 'function' && isInsideTelegramContext(tg)) {
-        tg.sendData(
-          JSON.stringify({
-            action: 'request_png_delivery',
-            brand: SITE_BRAND_NAME,
-            fileName,
-            sizeBytes: exportBlob.size,
-            userId,
-          })
-        );
-        setSentToChat(true);
-        setBanner({
-          kind: 'success',
-          text: 'Delivery request sent to your bot. Check your Telegram chat!',
+          kind: 'error',
+          text: errorMsg,
         });
         return;
       }
 
+      setSentToChat(true);
       setBanner({
-        kind: 'info',
-        text: 'Open this page inside your Telegram bot to send directly to chat, or tap Download below.',
+        kind: 'success',
+        text: 'PNG file sent to your Telegram chat!',
       });
     } catch (err) {
+      const errorMsg =
+        err instanceof Error ? err.message : 'Could not send PNG to Telegram chat.';
+      if (tg && typeof tg.showAlert === 'function') {
+        tg.showAlert(errorMsg);
+      }
       setBanner({
         kind: 'error',
-        text: err instanceof Error ? err.message : 'Could not send PNG to Telegram chat.',
+        text: errorMsg,
       });
     } finally {
       setIsSendingToChat(false);

@@ -185,7 +185,39 @@ async function startServer() {
     }
   });
 
-  app.post('/api/send-png', (req, res) => {
+  const tempDownloadStore = new Map<string, { buffer: Buffer; mime: string; fileName: string; expires: number }>();
+
+  app.post('/api/prepare-download', upload.single('document'), (req, res) => {
+    const file = req.file;
+    if (!file || !file.buffer || file.buffer.length === 0) {
+      res.status(400).json({ ok: false, error: 'File upload missing.' });
+      return;
+    }
+    const token = crypto.randomUUID();
+    tempDownloadStore.set(token, {
+      buffer: file.buffer,
+      mime: 'image/png',
+      fileName: 'removed-bg.png',
+      expires: Date.now() + 10 * 60 * 1000,
+    });
+    const downloadUrl = `${req.protocol}://${req.get('host')}/api/download-file?token=${token}`;
+    res.json({ ok: true, downloadUrl, fileName: 'removed-bg.png' });
+  });
+
+  app.get('/api/download-file', (req, res) => {
+    const token = String(req.query.token || '');
+    const item = tempDownloadStore.get(token);
+    if (!item || item.expires < Date.now()) {
+      res.status(404).send('Download link expired or not found.');
+      return;
+    }
+    res.setHeader('Content-Type', item.mime);
+    res.setHeader('Content-Disposition', `attachment; filename="${item.fileName}"`);
+    res.setHeader('Content-Length', String(item.buffer.length));
+    res.send(item.buffer);
+  });
+
+  app.post(['/api/send-to-chat', '/api/send-png'], (req, res) => {
     upload.single('document')(req, res, async (uploadErr) => {
       if (uploadErr) {
         const message =
@@ -196,21 +228,39 @@ async function startServer() {
         return;
       }
 
-      const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
+      const botToken = (process.env.TELEGRAM_BOT_TOKEN || process.env.BOT_TOKEN)?.trim();
       if (!botToken) {
         res.status(503).json({
           ok: false,
           code: 'BOT_NOT_CONFIGURED',
           error:
-            'TELEGRAM_BOT_TOKEN is not configured on the server. Add your bot token in Settings → Secrets or set a custom handler URL.',
+            'BOT_TOKEN is not configured on the server. Please configure your bot token.',
         });
         return;
       }
 
       const initData = typeof req.body?.initData === 'string' ? req.body.initData : '';
-      const verified = verifyTelegramInitData(initData, botToken);
-      if (!verified.valid) {
-        res.status(401).json({ ok: false, error: verified.reason });
+      const rawChatId = typeof req.body?.chat_id === 'string'
+        ? req.body.chat_id.trim()
+        : typeof req.body?.userId === 'string'
+          ? req.body.userId.trim()
+          : '';
+
+      let targetChatId = rawChatId;
+
+      if (initData) {
+        const verified = verifyTelegramInitData(initData, botToken);
+        if (verified.valid && verified.user?.id) {
+          targetChatId = String(verified.user.id);
+        } else if (!targetChatId) {
+          const reason = !verified.valid ? verified.reason : 'Invalid Telegram user data.';
+          res.status(401).json({ ok: false, error: reason });
+          return;
+        }
+      }
+
+      if (!targetChatId || !/^-?\d+$/.test(targetChatId)) {
+        res.status(400).json({ ok: false, error: 'Valid Telegram chat_id is required.' });
         return;
       }
 
@@ -225,7 +275,7 @@ async function startServer() {
         return;
       }
 
-      const safeFileName = sanitizePngFileName(file.originalname || req.body?.fileName);
+      const safeFileName = 'removed-bg.png';
       const brandLabel =
         typeof req.body?.brandName === 'string' && req.body.brandName.trim()
           ? req.body.brandName.trim().slice(0, 60)
@@ -233,7 +283,7 @@ async function startServer() {
 
       try {
         const tgForm = new FormData();
-        tgForm.append('chat_id', String(verified.user.id));
+        tgForm.append('chat_id', targetChatId);
         tgForm.append('caption', `${brandLabel} — High-Quality Transparent PNG Cutout`);
         const pngBlob = new Blob([new Uint8Array(file.buffer)], { type: 'image/png' });
         tgForm.append('document', pngBlob, safeFileName);
@@ -251,6 +301,7 @@ async function startServer() {
           res.status(502).json({
             ok: false,
             error:
+              tgJson?.description ||
               'Could not send PNG to Telegram chat. Make sure you have started the bot with /start.',
           });
           return;
