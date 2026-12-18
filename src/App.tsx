@@ -91,6 +91,7 @@ export default function App() {
   const [isProcessing, setIsProcessing] = useState(false);
   const [progressPct, setProgressPct] = useState(0);
   const [statusMessage, setStatusMessage] = useState('');
+  const [isStalled, setIsStalled] = useState(false);
 
   const [isSendingToChat, setIsSendingToChat] = useState(false);
   const [sentToChat, setSentToChat] = useState(false);
@@ -98,6 +99,8 @@ export default function App() {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const jobIdRef = useRef(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const watchdogTimerRef = useRef<number | null>(null);
   const originalUrlRef = useRef<string | null>(null);
   const resultUrlRef = useRef<string | null>(null);
   const pendingActionRef = useRef<{ type: 'picker' } | { type: 'blob'; blob: Blob } | null>(null);
@@ -183,8 +186,18 @@ export default function App() {
       return;
     }
 
+    // Cancel any previous in-flight task
+    abortControllerRef.current?.abort();
+    if (watchdogTimerRef.current !== null) {
+      window.clearTimeout(watchdogTimerRef.current);
+      watchdogTimerRef.current = null;
+    }
+
+    const abortController = new AbortController();
+    abortControllerRef.current = abortController;
     const currentJobId = ++jobIdRef.current;
 
+    setIsStalled(false);
     setBanner(null);
     setSentToChat(false);
     setIsSendingToChat(false);
@@ -197,19 +210,29 @@ export default function App() {
     setCompareMode('side-by-side');
 
     setIsProcessing(true);
-    setProgressPct(10);
-    setStatusMessage('Preparing image...');
+    setProgressPct(5);
+    setStatusMessage('Preparing photo for neural engine...');
+
+    // Mobile watchdog: trigger stall warning if processing exceeds 28s
+    watchdogTimerRef.current = window.setTimeout(() => {
+      if (jobIdRef.current === currentJobId) {
+        setIsStalled(true);
+      }
+    }, 28000);
 
     try {
-      const result = await runBackgroundRemoval(file, quality, (stage, pct) => {
-        if (jobIdRef.current !== currentJobId) return;
-        setProgressPct(pct);
-        if (stage === 'fetch') {
-          setStatusMessage(`Loading AI model (${pct}%)...`);
-        } else {
-          setStatusMessage(`Removing background (${pct}%)...`);
-        }
-      });
+      const result = await runBackgroundRemoval(
+        file,
+        quality,
+        (_stage, pct, detail) => {
+          if (jobIdRef.current !== currentJobId) return;
+          setProgressPct(pct);
+          if (detail) {
+            setStatusMessage(detail);
+          }
+        },
+        abortController.signal
+      );
 
       if (jobIdRef.current !== currentJobId) return;
 
@@ -219,6 +242,7 @@ export default function App() {
       replaceResultUrl(URL.createObjectURL(result.blob));
       setProgressPct(100);
       setIsProcessing(false);
+      setIsStalled(false);
 
       if (countUsage) {
         setUsage((prev) => {
@@ -239,13 +263,54 @@ export default function App() {
       if (jobIdRef.current !== currentJobId) return;
       setIsProcessing(false);
       setProgressPct(0);
+      setIsStalled(false);
+
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setBanner({
+          kind: 'info',
+          text: 'Background removal was cancelled.',
+        });
+        return;
+      }
+
       const msg = err instanceof Error && err.message ? err.message : 'Background removal failed.';
       setBanner({
         kind: 'error',
         text: msg,
       });
+    } finally {
+      if (watchdogTimerRef.current !== null) {
+        window.clearTimeout(watchdogTimerRef.current);
+        watchdogTimerRef.current = null;
+      }
     }
   }, []);
+
+  const handleCancel = useCallback(() => {
+    abortControllerRef.current?.abort();
+    if (watchdogTimerRef.current !== null) {
+      window.clearTimeout(watchdogTimerRef.current);
+      watchdogTimerRef.current = null;
+    }
+    setIsProcessing(false);
+    setProgressPct(0);
+    setStatusMessage('');
+    setIsStalled(false);
+    setBanner({
+      kind: 'info',
+      text: 'Background removal cancelled.',
+    });
+  }, []);
+
+  const handleRetryFast = useCallback(() => {
+    handleCancel();
+    setModelQuality('isnet_fp16');
+    if (sourceBlob) {
+      window.setTimeout(() => {
+        void processBlob(sourceBlob, 'isnet_fp16', false);
+      }, 100);
+    }
+  }, [handleCancel, processBlob, sourceBlob]);
 
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
@@ -309,9 +374,15 @@ export default function App() {
 
   const handleReset = () => {
     jobIdRef.current += 1;
+    abortControllerRef.current?.abort();
+    if (watchdogTimerRef.current !== null) {
+      window.clearTimeout(watchdogTimerRef.current);
+      watchdogTimerRef.current = null;
+    }
     setIsProcessing(false);
     setProgressPct(0);
     setStatusMessage('');
+    setIsStalled(false);
     setSourceBlob(null);
     setCutoutBlob(null);
     setDimensions(null);
@@ -794,8 +865,8 @@ export default function App() {
                     aria-hidden="true"
                   />
                 ) : (
-                  <Loader2
-                    className="w-4 h-4 text-stone-700 shrink-0 mt-0.5 animate-spin"
+                  <span
+                    className="w-4 h-4 rounded-full border-2 border-stone-300 border-t-stone-900 gpu-spinner shrink-0 mt-0.5"
                     aria-hidden="true"
                   />
                 )}
@@ -817,6 +888,9 @@ export default function App() {
                   onCompareModeChange={setCompareMode}
                   backdrop={backdrop}
                   onBackdropChange={setBackdrop}
+                  onCancel={handleCancel}
+                  isStalled={isStalled}
+                  onRetryFast={handleRetryFast}
                 />
               </div>
 

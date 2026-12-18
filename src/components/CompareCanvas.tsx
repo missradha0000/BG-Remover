@@ -14,6 +14,9 @@ interface CompareCanvasProps {
   onCompareModeChange: (mode: CompareMode) => void;
   backdrop: BackdropId;
   onBackdropChange: (backdrop: BackdropId) => void;
+  onCancel?: () => void;
+  isStalled?: boolean;
+  onRetryFast?: () => void;
 }
 
 export function CompareCanvas({
@@ -27,6 +30,9 @@ export function CompareCanvas({
   onCompareModeChange,
   backdrop,
   onBackdropChange,
+  onCancel,
+  isStalled,
+  onRetryFast,
 }: CompareCanvasProps) {
   const [splitPct, setSplitPct] = useState(50);
   const [origFailed, setOrigFailed] = useState(false);
@@ -126,7 +132,7 @@ export function CompareCanvas({
         </div>
       </div>
 
-      {/* Processing Progress Bar */}
+      {/* Processing Progress Bar with Hardware-Accelerated Spinner & Cancel Support */}
       {isProcessing && (
         <div
           className="mb-4 p-3.5 rounded-xl bg-[#FEFCE8] border border-[#FDE047]"
@@ -134,11 +140,25 @@ export function CompareCanvas({
           aria-live="polite"
         >
           <div className="flex items-center justify-between gap-3 text-sm font-semibold text-stone-900">
-            <span className="inline-flex items-center gap-2 min-w-0">
-              <Loader2 className="w-4 h-4 animate-spin shrink-0 text-[#CA8A04]" aria-hidden="true" />
-              <span className="truncate">{statusMessage}</span>
+            <span className="inline-flex items-center gap-2.5 min-w-0">
+              <span
+                className="w-4 h-4 rounded-full border-2 border-[#CA8A04]/25 border-t-[#CA8A04] gpu-spinner shrink-0"
+                aria-hidden="true"
+              />
+              <span className="truncate text-xs sm:text-sm">{statusMessage}</span>
             </span>
-            <span className="font-mono text-xs tabular-nums shrink-0">{progressPct}%</span>
+            <div className="flex items-center gap-2 shrink-0">
+              <span className="font-mono text-xs tabular-nums text-stone-950 font-bold">{progressPct}%</span>
+              {onCancel && (
+                <button
+                  type="button"
+                  onClick={onCancel}
+                  className="text-[11px] font-bold text-stone-600 hover:text-red-700 px-2 py-0.5 rounded-md hover:bg-stone-200/60 transition-colors cursor-pointer"
+                >
+                  Cancel
+                </button>
+              )}
+            </div>
           </div>
           <div className="w-full h-2 bg-[#FEF08A] rounded-full overflow-hidden mt-2.5">
             <div
@@ -146,6 +166,21 @@ export function CompareCanvas({
               style={{ transform: `scaleX(${Math.max(0.03, progressPct / 100)})` }}
             />
           </div>
+
+          {isStalled && (
+            <div className="mt-3 pt-2.5 border-t border-[#FDE047]/80 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="text-amber-950">Taking longer on this phone?</span>
+              {onRetryFast && (
+                <button
+                  type="button"
+                  onClick={onRetryFast}
+                  className="font-bold text-[#15803D] hover:text-[#166534] underline underline-offset-2 cursor-pointer"
+                >
+                  Switch to Fast (512px) & Retry
+                </button>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -198,11 +233,15 @@ export function CompareCanvas({
                   className="max-w-full max-h-[380px] w-auto h-auto object-contain block"
                 />
               ) : (
-                <div className="flex flex-col items-center justify-center gap-2 p-5 text-center bg-white/90 rounded-xl border border-stone-200 mx-4">
-                  <Loader2
-                    className={`w-5 h-5 text-stone-900 ${isProcessing ? 'animate-spin' : ''}`}
-                    aria-hidden="true"
-                  />
+                <div className="flex flex-col items-center justify-center gap-2.5 p-5 text-center bg-white/90 rounded-xl border border-stone-200 mx-4">
+                  {isProcessing ? (
+                    <span
+                      className="w-6 h-6 rounded-full border-2 border-stone-300 border-t-stone-900 gpu-spinner shrink-0"
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <ImageIcon className="w-6 h-6 text-stone-400" aria-hidden="true" />
+                  )}
                   <span className="text-xs font-medium text-stone-700">
                     {isProcessing ? 'Refining hair and edges...' : 'Cutout preview'}
                   </span>

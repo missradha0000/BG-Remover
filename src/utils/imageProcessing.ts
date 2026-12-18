@@ -7,7 +7,34 @@ import {
 } from './modelAssetCache';
 
 export const MAX_BYTES = 12 * 1024 * 1024;
-export const MAX_DIMENSION = 2048;
+export const MAX_DIMENSION_DESKTOP = 2048;
+export const MAX_DIMENSION_MOBILE = 1280;
+export const MAX_DIMENSION = MAX_DIMENSION_DESKTOP;
+
+export const isMobileDevice = (): boolean => {
+  if (typeof navigator === 'undefined') return false;
+  return /Android|iPhone|iPad/i.test(navigator.userAgent);
+};
+
+export function getMaxDimensionForDevice(): number {
+  return isMobileDevice() ? MAX_DIMENSION_MOBILE : MAX_DIMENSION_DESKTOP;
+}
+
+/**
+ * Safely releases GPU memory buffers allocated to an HTMLCanvasElement
+ * without waiting for asynchronous garbage collection.
+ */
+export function releaseCanvas(canvas: HTMLCanvasElement | null): void {
+  if (!canvas) return;
+  try {
+    const ctx = canvas.getContext('2d');
+    if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
+    canvas.width = 0;
+    canvas.height = 0;
+  } catch {
+    // Ignore canvas context cleanup quirks
+  }
+}
 
 /**
  * High-precision standard model: IS-Net general use (FP16 ONNX, ~88 MB)
@@ -29,11 +56,6 @@ export const LOCAL_MODEL_CANDIDATES = [
   './model_quantized.onnx',
 ];
 
-export const isMobileDevice = (): boolean => {
-  if (typeof navigator === 'undefined') return false;
-  return /Android|iPhone|iPad/i.test(navigator.userAgent);
-};
-
 // Enable hardware acceleration in ONNX Runtime Web
 if (typeof window !== 'undefined') {
   ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.21.0/dist/';
@@ -54,19 +76,22 @@ let sessionLoadingPromise: Promise<ort.InferenceSession> | null = null;
 
 /**
  * Resolves the active model URL.
- * Checks if a locally hosted model file exists in the public directory;
- * otherwise uses the high-precision IS-Net FP16 CDN URL.
+ * Checks if a locally hosted model file exists in the public directory (with a strict 1s timeout);
+ * otherwise falls back immediately to the high-precision IS-Net CDN URL without stalling.
  */
 async function resolveModelUrl(): Promise<string> {
   if (typeof window === 'undefined') return ISNET_GENERAL_USE_REMOTE_URL;
   for (const candidate of LOCAL_MODEL_CANDIDATES) {
     try {
-      const headCheck = await fetch(candidate, { method: 'HEAD' });
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), 1000);
+      const headCheck = await fetch(candidate, { method: 'HEAD', signal: controller.signal });
+      window.clearTimeout(timer);
       if (headCheck.ok) {
         return candidate;
       }
     } catch {
-      // Check next candidate
+      // Check next candidate or timed out quickly
     }
   }
   return ISNET_GENERAL_USE_REMOTE_URL;
@@ -78,7 +103,8 @@ async function resolveModelUrl(): Promise<string> {
  * Enables WebGPU with WASM fallback and graphOptimizationLevel: 'all' for optimal mobile inference speed.
  */
 async function getOrInitInferenceSession(
-  onProgress?: (stage: 'fetch' | 'compute', pct: number) => void
+  onProgress?: (stage: 'fetch' | 'compute', pct: number, detail?: string) => void,
+  abortSignal?: AbortSignal
 ): Promise<ort.InferenceSession> {
   if (sessionInstance) {
     return sessionInstance;
@@ -91,14 +117,19 @@ async function getOrInitInferenceSession(
   sessionLoadingPromise = (async () => {
     installPersistentModelCache();
 
+    if (abortSignal?.aborted) throw new DOMException('Session initialization cancelled', 'AbortError');
+
     const modelUrl = await resolveModelUrl();
-    onProgress?.('fetch', 5);
+    onProgress?.('fetch', 5, 'Connecting to neural model cache...');
 
     const modelBuffer = await getModelBinaryWithCache(modelUrl, (pct) => {
-      onProgress?.('fetch', pct);
+      if (abortSignal?.aborted) throw new DOMException('Download cancelled', 'AbortError');
+      onProgress?.('fetch', pct, `Downloading AI model (${pct}%)...`);
     });
 
-    onProgress?.('compute', 10);
+    if (abortSignal?.aborted) throw new DOMException('Session initialization cancelled', 'AbortError');
+    onProgress?.('compute', 15, 'Compiling neural network...');
+    await new Promise((resolve) => setTimeout(resolve, 10)); // Cooperative yield
 
     const isMobile = isMobileDevice();
 
@@ -194,7 +225,10 @@ export function validateEndpointUrl(rawUrl: string): { valid: boolean; reason?: 
   }
 }
 
-export function prepareHighDetailImage(file: Blob): Promise<PreparedImage> {
+export function prepareHighDetailImage(
+  file: Blob,
+  maxDimension = getMaxDimensionForDevice()
+): Promise<PreparedImage> {
   return new Promise((resolve, reject) => {
     const img = new Image();
     const tempUrl = URL.createObjectURL(file);
@@ -203,17 +237,18 @@ export function prepareHighDetailImage(file: Blob): Promise<PreparedImage> {
       URL.revokeObjectURL(tempUrl);
       let { width, height } = img;
 
-      if (width <= MAX_DIMENSION && height <= MAX_DIMENSION) {
+      if (width <= maxDimension && height <= maxDimension) {
+        img.src = '';
         resolve({ blob: file, width, height });
         return;
       }
 
       if (width > height) {
-        height = Math.round((height * MAX_DIMENSION) / width);
-        width = MAX_DIMENSION;
+        height = Math.round((height * maxDimension) / width);
+        width = maxDimension;
       } else {
-        width = Math.round((width * MAX_DIMENSION) / height);
-        height = MAX_DIMENSION;
+        width = Math.round((width * maxDimension) / height);
+        height = maxDimension;
       }
 
       const canvas = document.createElement('canvas');
@@ -221,15 +256,18 @@ export function prepareHighDetailImage(file: Blob): Promise<PreparedImage> {
       canvas.height = height;
       const ctx = canvas.getContext('2d');
       if (!ctx) {
+        img.src = '';
         reject(new Error('Could not initialize image canvas.'));
         return;
       }
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = 'high';
       ctx.drawImage(img, 0, 0, width, height);
+      img.src = '';
 
       canvas.toBlob(
         (blob) => {
+          releaseCanvas(canvas);
           if (blob) {
             resolve({ blob, width, height });
           } else {
@@ -237,12 +275,13 @@ export function prepareHighDetailImage(file: Blob): Promise<PreparedImage> {
           }
         },
         'image/png',
-        1.0
+        0.95
       );
     };
 
     img.onerror = () => {
       URL.revokeObjectURL(tempUrl);
+      img.src = '';
       reject(new Error('Could not read the selected photo.'));
     };
 
@@ -252,40 +291,68 @@ export function prepareHighDetailImage(file: Blob): Promise<PreparedImage> {
 
 /**
  * Executes high-precision background removal optimized for mobile speed:
- * 1. Resizes input tensor image to 512x512 (or 768x768 for high detail) for fast 2-5s mobile inference.
+ * 1. Resizes input tensor image to 512x512 for fast 2-4s mobile inference (or 768x768 on desktop).
  * 2. Normalizes pixel values with mean [0.5, 0.5, 0.5] and std [1.0, 1.0, 1.0] (NCHW layout).
- * 3. Runs ONNX inference using SIMD, multi-threading, and WebGPU/WASM.
- * 4. Applies Min-Max normalization on the model's output tensor.
- * 5. Applies strict alpha clamping / thresholding:
- *    - normalized > 0.80 forced to 1.0 (alpha = 255) -> ZERO holes/dots inside face or clothing.
- *    - normalized < 0.20 forced to 0.0 (alpha = 0) -> ZERO background noise/halos.
- *    - values in between smoothly scaled for soft, natural edge feathering.
+ * 3. Runs ONNX inference using SIMD, multi-threading, and WebGPU/WASM with cooperative event loop yielding.
+ * 4. Smooth monotonic progress updates prevent UI freeze perception on mobile devices.
+ * 5. Applies Min-Max normalization on the model's output tensor + strict alpha clamping (>0.80 -> 255, <0.20 -> 0).
  * 6. Smoothly upscales alpha mask back to original resolution with GPU-accelerated canvas destination-in.
+ * 7. Immediately releases intermediate canvas memory buffers to prevent WebKit/Telegram crashes.
  */
 export async function runBackgroundRemoval(
   sourceBlob: Blob,
   model: ModelQuality,
-  onProgress: (stage: 'fetch' | 'compute', pct: number) => void
+  onProgress: (stage: 'fetch' | 'compute', pct: number, detail?: string) => void,
+  abortSignal?: AbortSignal
 ): Promise<CutoutResult> {
+  const checkAborted = () => {
+    if (abortSignal?.aborted) {
+      throw new DOMException('Background removal was cancelled.', 'AbortError');
+    }
+  };
+
+  checkAborted();
   const t0 = performance.now();
 
-  // 1. Prepare and cap oversized source image to prevent mobile memory pressure
-  onProgress('compute', 5);
-  const prepared = await prepareHighDetailImage(sourceBlob);
+  // 1. Prepare and clamp oversized source image to prevent mobile memory pressure
+  onProgress('compute', 5, 'Downscaling photo for neural processing...');
+  await new Promise((resolve) => setTimeout(resolve, 10)); // Cooperative yield to paint UI
+  checkAborted();
+
+  const isMobile = isMobileDevice();
+  const maxDim = isMobile
+    ? (model === 'isnet_fp16' ? 1024 : MAX_DIMENSION_MOBILE)
+    : MAX_DIMENSION_DESKTOP;
+
+  const prepared = await prepareHighDetailImage(sourceBlob, maxDim);
+  checkAborted();
   const { width: origWidth, height: origHeight } = prepared;
 
   // 2. Load or reuse cached session
+  onProgress('compute', 15, 'Initializing neural engine...');
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  checkAborted();
+
   let session: ort.InferenceSession;
   try {
-    session = await getOrInitInferenceSession(onProgress);
+    session = await getOrInitInferenceSession((stage, pct, detail) => {
+      checkAborted();
+      if (stage === 'fetch') {
+        onProgress('fetch', pct, detail || `Downloading AI model (${pct}%)...`);
+      } else {
+        const mapped = Math.round(15 + (pct / 100) * 15);
+        onProgress('compute', mapped, detail || 'Compiling neural model...');
+      }
+    }, abortSignal);
   } catch (err) {
+    checkAborted();
     // If cached model was corrupted, clear local cache and retry once cleanly
     await clearPersistentModelCache();
-    session = await getOrInitInferenceSession(onProgress);
+    session = await getOrInitInferenceSession(onProgress, abortSignal);
   }
 
-  onProgress('compute', 25);
-  // Yield to browser main thread so Telegram WebView paints the 25% progress state smoothly
+  checkAborted();
+  onProgress('compute', 32, 'Preparing image tensor...');
   await new Promise((resolve) => setTimeout(resolve, 10));
 
   // 3. Load prepared image into DOM element to draw onto inference canvas
@@ -303,13 +370,12 @@ export async function runBackgroundRemoval(
     el.src = url;
   });
 
-  onProgress('compute', 35);
+  checkAborted();
 
   // 4. Optimize Model Input Size for Mobile Speed:
-  // On mobile devices, force 512x512 "Fast" mode to complete inference in 2-4s without freezing.
-  // On desktop, allow 768x768 for High Detail mode.
-  const isMobile = isMobileDevice();
-  const preferredSize = isMobile ? 512 : (model === 'isnet' ? 768 : 512);
+  // Fast mode uses 512x512 (default on mobile) for snappy 2-4s inference without freezing.
+  // If user requests High Detail, use 640x640 on mobile and 768x768 on desktop.
+  const preferredSize = model === 'isnet' ? (isMobile ? 640 : 768) : 512;
   let inputSize = preferredSize;
   let results: ort.InferenceSession.OnnxValueMapType;
 
@@ -336,15 +402,31 @@ export async function runBackgroundRemoval(
       floatData[bOffset + i] = rgba[pi + 2] / 255.0 - 0.5;
     }
 
+    releaseCanvas(canvas);
     return new ort.Tensor('float32', floatData, [1, 3, size, size]);
   };
 
-  onProgress('compute', 50);
+  onProgress('compute', 48, 'Extracting background...');
   await new Promise((resolve) => setTimeout(resolve, 10));
+  checkAborted();
 
-  // 5. Run ONNX model inference (dynamically resolves input and output tensor names)
+  // 5. Run ONNX model inference with monotonic progress ticker
   const inputName = session.inputNames[0] || 'input_image';
   const outputName = session.outputNames[0] || 'output_image';
+
+  let currentComputePct = 50;
+  const progressTicker = window.setInterval(() => {
+    if (currentComputePct < 78) {
+      currentComputePct += 2;
+      const detail =
+        currentComputePct < 60
+          ? 'Neural network segmenting subject...'
+          : currentComputePct < 70
+            ? 'Detecting fine hair and transparent boundaries...'
+            : 'Generating matte alpha silhouette...';
+      onProgress('compute', currentComputePct, detail);
+    }
+  }, 400);
 
   try {
     const inputTensor = buildInputTensor(inputSize);
@@ -358,15 +440,19 @@ export async function runBackgroundRemoval(
     } else {
       throw dimErr;
     }
+  } finally {
+    window.clearInterval(progressTicker);
   }
 
+  checkAborted();
+  onProgress('compute', 80, 'Refining edge contrast...');
+  await new Promise((resolve) => setTimeout(resolve, 10));
+
+  // 6. Postprocess mask: Min-Max normalization + strict alpha clamping (>0.80 -> 255, <0.20 -> 0)
   const outputTensor = results[outputName];
   const rawMask = outputTensor.data as Float32Array;
   const numPixels = inputSize * inputSize;
 
-  onProgress('compute', 80);
-
-  // 6. Postprocess mask: Min-Max normalization + strict alpha clamping (>0.80 -> 255, <0.20 -> 0)
   let minVal = Infinity;
   let maxVal = -Infinity;
   for (let i = 0; i < numPixels; i++) {
@@ -376,12 +462,9 @@ export async function runBackgroundRemoval(
   }
   const range = maxVal - minVal || 1.0;
 
-  // Strict clamping thresholds:
-  // Any normalized value > 0.80 forced to 1.0 (alpha = 255) to completely fill tiny transparent dots in face/clothes.
-  // Any normalized value < 0.20 forced to 0.0 (alpha = 0) to completely clean the background.
   const UPPER_THRESHOLD = 0.80;
   const LOWER_THRESHOLD = 0.20;
-  const THRESHOLD_SPAN = UPPER_THRESHOLD - LOWER_THRESHOLD; // 0.60
+  const THRESHOLD_SPAN = UPPER_THRESHOLD - LOWER_THRESHOLD;
 
   const maskCanvas = document.createElement('canvas');
   maskCanvas.width = inputSize;
@@ -416,31 +499,41 @@ export async function runBackgroundRemoval(
   }
   maskCtx.putImageData(maskImageData, 0, 0);
 
-  onProgress('compute', 90);
+  checkAborted();
+  onProgress('compute', 90, 'Compositing transparent cutout...');
+  await new Promise((resolve) => setTimeout(resolve, 10));
 
   // 7. Smoothly upscale alpha mask back to original resolution with GPU-accelerated canvas destination-in
   const outCanvas = document.createElement('canvas');
   outCanvas.width = origWidth;
   outCanvas.height = origHeight;
   const outCtx = outCanvas.getContext('2d');
-  if (!outCtx) throw new Error('Could not create output canvas context.');
+  if (!outCtx) {
+    releaseCanvas(maskCanvas);
+    throw new Error('Could not create output canvas context.');
+  }
 
   outCtx.imageSmoothingEnabled = true;
   outCtx.imageSmoothingQuality = 'high';
 
   // Draw full-resolution original image
   outCtx.drawImage(img, 0, 0, origWidth, origHeight);
+  img.src = '';
 
   // Smoothly upscale and composite the alpha mask
   outCtx.globalCompositeOperation = 'destination-in';
   outCtx.drawImage(maskCanvas, 0, 0, origWidth, origHeight);
+  releaseCanvas(maskCanvas);
 
-  onProgress('compute', 98);
+  checkAborted();
+  onProgress('compute', 97, 'Encoding transparent PNG...');
+  await new Promise((resolve) => setTimeout(resolve, 10));
 
   // 8. Export transparent PNG blob
   const outputBlob = await new Promise<Blob>((resolve, reject) => {
     outCanvas.toBlob(
       (blob) => {
+        releaseCanvas(outCanvas);
         if (blob) resolve(blob);
         else reject(new Error('Failed to generate PNG cutout.'));
       },
@@ -449,7 +542,8 @@ export async function runBackgroundRemoval(
     );
   });
 
-  onProgress('compute', 100);
+  checkAborted();
+  onProgress('compute', 100, 'Done!');
 
   const elapsedSeconds = Number(((performance.now() - t0) / 1000).toFixed(1));
   return {
@@ -487,6 +581,8 @@ export async function exportPngWithBackdrop(
       ctx.drawImage(img, 0, 0);
       canvas.toBlob(
         (blob) => {
+          releaseCanvas(canvas);
+          img.src = '';
           if (blob) resolve(blob);
           else reject(new Error('Could not export PNG file.'));
         },
@@ -496,6 +592,7 @@ export async function exportPngWithBackdrop(
     };
     img.onerror = () => {
       URL.revokeObjectURL(url);
+      img.src = '';
       reject(new Error('Could not load cutout image.'));
     };
     img.src = url;

@@ -143,6 +143,8 @@ export function PromoBannerCarousel({ banners }: PromoBannerCarouselProps) {
                 <img
                   src={banner.image}
                   alt={banner.alt}
+                  loading="lazy"
+                  decoding="async"
                   referrerPolicy="no-referrer"
                   draggable={false}
                   onError={() =>

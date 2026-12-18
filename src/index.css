@@ -49,3 +49,15 @@
 .no-scrollbar::-webkit-scrollbar {
   display: none;
 }
+
+@keyframes gpu-spin {
+  0% { transform: rotate(0deg) translateZ(0); }
+  100% { transform: rotate(360deg) translateZ(0); }
+}
+
+.gpu-spinner {
+  display: inline-block;
+  will-change: transform;
+  transform: translateZ(0);
+  animation: gpu-spin 0.75s linear infinite;
+}
