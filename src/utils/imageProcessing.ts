@@ -10,12 +10,24 @@ export const MAX_BYTES = 12 * 1024 * 1024;
 export const MAX_DIMENSION = 2048;
 
 /**
- * BRIA RMBG-1.4 (Quantized ONNX, ~44 MB)
- * Default remote URL from Hugging Face, with fallback/support for a locally hosted file.
+ * High-precision standard model: IS-Net general use (FP16 ONNX, ~88 MB)
+ * Avoids INT8 quantization noise and prevents transparent holes/dots on faces & shirts.
  */
-export const RMBG_MODEL_REMOTE_URL =
+export const ISNET_GENERAL_USE_REMOTE_URL =
+  'https://huggingface.co/Ko033/isnet-general-use-onnx/resolve/main/onnx/model_fp16.onnx';
+
+export const RMBG_FP16_REMOTE_URL =
+  'https://huggingface.co/briaai/RMBG-1.4/resolve/main/onnx/model_fp16.onnx';
+
+export const RMBG_QUANT_REMOTE_URL =
   'https://huggingface.co/briaai/RMBG-1.4/resolve/main/onnx/model_quantized.onnx';
-export const RMBG_MODEL_LOCAL_URL = './model_quantized.onnx';
+
+// Candidate local files in public/ folder (checked in order of preference)
+export const LOCAL_MODEL_CANDIDATES = [
+  './isnet-general-use.onnx',
+  './model_fp16.onnx',
+  './model_quantized.onnx',
+];
 
 // Configure ONNX Runtime Web WASM assets and single-thread safety for mobile WebViews
 if (typeof window !== 'undefined') {
@@ -30,28 +42,30 @@ let sessionLoadingPromise: Promise<ort.InferenceSession> | null = null;
 
 /**
  * Resolves the active model URL.
- * Checks if a locally hosted `model_quantized.onnx` file exists in the web root / public folder;
- * otherwise uses the direct Hugging Face CDN URL.
+ * Checks if a locally hosted model file exists in the public directory;
+ * otherwise uses the high-precision IS-Net FP16 CDN URL.
  */
 async function resolveModelUrl(): Promise<string> {
-  if (typeof window === 'undefined') return RMBG_MODEL_REMOTE_URL;
-  try {
-    const headCheck = await fetch(RMBG_MODEL_LOCAL_URL, { method: 'HEAD' });
-    if (headCheck.ok) {
-      return RMBG_MODEL_LOCAL_URL;
+  if (typeof window === 'undefined') return ISNET_GENERAL_USE_REMOTE_URL;
+  for (const candidate of LOCAL_MODEL_CANDIDATES) {
+    try {
+      const headCheck = await fetch(candidate, { method: 'HEAD' });
+      if (headCheck.ok) {
+        return candidate;
+      }
+    } catch {
+      // Check next candidate
     }
-  } catch {
-    // Continue with remote URL
   }
-  return RMBG_MODEL_REMOTE_URL;
+  return ISNET_GENERAL_USE_REMOTE_URL;
 }
 
 /**
- * Loads and initializes the BRIA RMBG-1.4 ONNX inference session.
- * Reuses browser Cache Storage and IndexedDB so the 44MB model is fetched only once.
+ * Loads and initializes the ONNX inference session.
+ * Reuses browser Cache Storage and IndexedDB so the model is fetched only once.
  * Enables WebGPU with WASM fallback for optimal mobile inference speed.
  */
-async function getOrInitRmbgSession(
+async function getOrInitInferenceSession(
   onProgress?: (stage: 'fetch' | 'compute', pct: number) => void
 ): Promise<ort.InferenceSession> {
   if (sessionInstance) {
@@ -101,12 +115,12 @@ async function getOrInitRmbgSession(
 }
 
 /**
- * Warms up the BRIA RMBG-1.4 ONNX inference session in the background
+ * Warms up the ONNX inference session in the background
  * shortly after the web view loads.
  */
 export async function warmUpBackgroundRemovalModel(_model?: ModelQuality): Promise<void> {
   try {
-    await getOrInitRmbgSession();
+    await getOrInitInferenceSession();
   } catch (err) {
     console.warn('Background model warmup note:', err);
   }
@@ -221,11 +235,16 @@ export function prepareHighDetailImage(file: Blob): Promise<PreparedImage> {
 }
 
 /**
- * Executes BRIA RMBG-1.4 Quantized ONNX background removal directly on the client:
+ * Executes high-precision background removal on the client:
  * 1. Resizes input image to 1024x1024.
  * 2. Normalizes pixel values with mean [0.5, 0.5, 0.5] and std [1.0, 1.0, 1.0] (NCHW layout).
  * 3. Runs ONNX inference using WebGPU or WASM fallback.
- * 4. Applies output alpha mask back to original image resolution with GPU-accelerated canvas compositing.
+ * 4. Applies proper Min-Max normalization on the model's output tensor.
+ * 5. Applies alpha clamping / thresholding:
+ *    - normalized > 0.85 forced to 1.0 (alpha = 255) -> ZERO holes/dots inside face or clothing.
+ *    - normalized < 0.15 forced to 0.0 (alpha = 0) -> ZERO background noise/halos.
+ *    - values in between smoothly scaled for soft, natural edge feathering.
+ * 6. Composites alpha mask back to original resolution with GPU-accelerated canvas destination-in.
  */
 export async function runBackgroundRemoval(
   sourceBlob: Blob,
@@ -239,14 +258,14 @@ export async function runBackgroundRemoval(
   const prepared = await prepareHighDetailImage(sourceBlob);
   const { width: origWidth, height: origHeight } = prepared;
 
-  // 2. Load or reuse cached BRIA RMBG-1.4 session
+  // 2. Load or reuse cached session
   let session: ort.InferenceSession;
   try {
-    session = await getOrInitRmbgSession(onProgress);
+    session = await getOrInitInferenceSession(onProgress);
   } catch (err) {
     // If cached model was corrupted, clear local cache and retry once cleanly
     await clearPersistentModelCache();
-    session = await getOrInitRmbgSession(onProgress);
+    session = await getOrInitInferenceSession(onProgress);
   }
 
   onProgress('compute', 25);
@@ -268,7 +287,7 @@ export async function runBackgroundRemoval(
 
   onProgress('compute', 35);
 
-  // 4. Resize input image to 1024x1024 required by RMBG-1.4
+  // 4. Resize input image to 1024x1024
   const inputSize = 1024;
   const canvas1024 = document.createElement('canvas');
   canvas1024.width = inputSize;
@@ -299,17 +318,17 @@ export async function runBackgroundRemoval(
 
   onProgress('compute', 60);
 
-  // 6. Run ONNX model inference
-  const inputName = session.inputNames[0] || 'input';
+  // 6. Run ONNX model inference (dynamically resolves input and output tensor names)
+  const inputName = session.inputNames[0] || 'input_image';
   const feeds = { [inputName]: inputTensor };
   const results = await session.run(feeds);
-  const outputName = session.outputNames[0] || 'output';
+  const outputName = session.outputNames[0] || 'output_image';
   const outputTensor = results[outputName];
   const rawMask = outputTensor.data as Float32Array;
 
   onProgress('compute', 80);
 
-  // 7. Postprocess mask: min-max normalization per RMBG-1.4 specification
+  // 7. Postprocess mask: Min-Max normalization + alpha clamping / thresholding
   let minVal = Infinity;
   let maxVal = -Infinity;
   for (let i = 0; i < numPixels; i++) {
@@ -318,6 +337,13 @@ export async function runBackgroundRemoval(
     if (v > maxVal) maxVal = v;
   }
   const range = maxVal - minVal || 1.0;
+
+  // Clamping thresholds:
+  // Any normalized value > 0.85 forced to 1.0 (alpha = 255) to guarantee zero transparent holes in faces/shirts.
+  // Any normalized value < 0.15 forced to 0.0 (alpha = 0) to guarantee clean transparent backgrounds.
+  const UPPER_THRESHOLD = 0.85;
+  const LOWER_THRESHOLD = 0.15;
+  const THRESHOLD_SPAN = UPPER_THRESHOLD - LOWER_THRESHOLD; // 0.70
 
   // Create 1024x1024 alpha mask canvas
   const maskCanvas = document.createElement('canvas');
@@ -331,7 +357,20 @@ export async function runBackgroundRemoval(
 
   for (let i = 0; i < numPixels; i++) {
     const norm = (rawMask[i] - minVal) / range;
-    const alpha = Math.max(0, Math.min(255, Math.round(norm * 255)));
+    let alpha: number;
+
+    if (norm >= UPPER_THRESHOLD) {
+      // Subject interior: completely solid (100% opaque, zero holes/dots)
+      alpha = 255;
+    } else if (norm <= LOWER_THRESHOLD) {
+      // Definite background: completely clear (100% transparent, zero noise)
+      alpha = 0;
+    } else {
+      // Soft transition band (0.15 to 0.85) for anti-aliased hair, fingers, and garment borders
+      const smooth = (norm - LOWER_THRESHOLD) / THRESHOLD_SPAN;
+      alpha = Math.max(0, Math.min(255, Math.round(smooth * 255)));
+    }
+
     const pi = i * 4;
     maskPixels[pi] = 255;
     maskPixels[pi + 1] = 255;

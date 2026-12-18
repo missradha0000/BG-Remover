@@ -18,7 +18,8 @@ const inFlightRequests = new Map<string, Promise<Response>>();
 let idbPromise: Promise<IDBDatabase | null> | null = null;
 
 function isCacheableModelAsset(url: string): boolean {
-  if (url.includes('model_quantized.onnx') || url.includes('RMBG-1.4')) return true;
+  if (url.includes('isnet') || url.includes('IS-Net') || url.includes('model_fp16')) return true;
+  if (url.includes('model_quantized.onnx') || url.includes('RMBG-1.4') || url.includes('BiRefNet')) return true;
   if (url.includes('onnxruntime-web')) return true;
   if (MODEL_ASSET_HOST_RE.test(url)) return true;
   if (url.includes('background-removal-data') && MODEL_BINARY_EXT_RE.test(url)) return true;
