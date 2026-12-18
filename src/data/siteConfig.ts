@@ -20,9 +20,12 @@ export interface AdContactConfig {
 
 export const SITE_BRAND_NAME = 'Tveezal BG';
 
+export const DEFAULT_WORKER_URL = 'https://tveezalbg.missradha0000.workers.dev';
+export const FALLBACK_WORKER_URL = 'https://bg-remover.missradha0000.workers.dev';
+
 /**
- * Optional backend API base URL (empty for pure GitHub Pages static hosting).
- * Can be overridden via VITE_API_BASE_URL environment variable if a backend is deployed.
+ * Optional backend API base URL.
+ * Can be overridden via VITE_API_BASE_URL environment variable.
  */
 export const API_BASE_URL: string = (
   typeof import.meta !== 'undefined' && import.meta.env?.VITE_API_BASE_URL
@@ -41,8 +44,9 @@ export function getApiBaseUrl(): string {
   ) {
     return '';
   }
-  // Pure static GitHub Pages has no backend server
-  return '';
+  // When running on GitHub Pages (missradha0000.github.io) or outside local dev,
+  // route requests to the Cloudflare Worker backend.
+  return DEFAULT_WORKER_URL;
 }
 
 /**

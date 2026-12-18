@@ -6,6 +6,7 @@ import {
   Loader2,
   RotateCcw,
   Send,
+  Share2,
   Upload,
 } from 'lucide-react';
 import { ChannelGateModal } from './components/ChannelGateModal';
@@ -33,6 +34,7 @@ import {
   type ModelQuality,
   type UsageState,
 } from './types/telegram';
+import { sendCutoutToTelegramChat } from './utils/telegramDelivery';
 import {
   buildCutoutFileName,
   exportPngWithBackdrop,
@@ -106,6 +108,8 @@ export default function App() {
   const pendingActionRef = useRef<{ type: 'picker' } | { type: 'blob'; blob: Blob } | null>(null);
 
   const requiresChannelJoin = !usage.unlimitedUnlocked && usage.usedCount >= FREE_IMAGE_LIMIT;
+  const tg = getTelegramWebApp();
+  const isInsideTelegram = isInsideTelegramContext(tg);
 
   useEffect(() => {
     installPersistentModelCache();
@@ -483,6 +487,7 @@ export default function App() {
 
     const tg = getTelegramWebApp();
     const isMobile = isMobileDevice();
+    const isInsideTelegram = isInsideTelegramContext(tg);
 
     setIsSendingToChat(true);
     setBanner({
@@ -494,54 +499,33 @@ export default function App() {
       const exportBlob = await exportPngWithBackdrop(cutoutBlob, backdrop);
       const fileName = 'removed-bg.png';
 
-      // 1. If an active backend API is available (e.g. in local dev server or custom VITE_API_BASE_URL),
-      // attempt direct bot dispatch to user chat
-      const baseUrl = getApiBaseUrl();
-      const isLocalOrPreview =
-        typeof window !== 'undefined' &&
-        (window.location.hostname === 'localhost' ||
-          window.location.hostname === '127.0.0.1' ||
-          window.location.hostname.endsWith('.run.app'));
+      // 1. If inside Telegram WebApp, dispatch directly via Cloudflare Worker POST /send-file
+      if (isInsideTelegram) {
+        const delivery = await sendCutoutToTelegramChat({
+          blob: exportBlob,
+          fileName,
+          brandName: SITE_BRAND_NAME,
+        });
 
-      const hasBackend = Boolean(baseUrl || isLocalOrPreview);
-      const userId = tg?.initDataUnsafe?.user?.id ?? null;
-      const initData = tg?.initData ?? '';
-
-      if (hasBackend && userId && serverBotConfigured !== false) {
-        try {
-          const formData = new FormData();
-          formData.append('document', exportBlob, fileName);
-          formData.append('chat_id', String(userId));
-          formData.append('userId', String(userId));
-          formData.append('initData', initData);
-          formData.append('brandName', SITE_BRAND_NAME);
-
-          const targetEndpoint = baseUrl ? `${baseUrl}/api/send-to-chat` : '/api/send-to-chat';
-          const res = await fetch(targetEndpoint, {
-            method: 'POST',
-            body: formData,
+        if (delivery.ok) {
+          setSentToChat(true);
+          setBanner({
+            kind: 'success',
+            text: 'PNG cutout sent directly to your Telegram chat!',
           });
-
-          const payload = (await res.json().catch(() => null)) as
-            | { ok?: boolean; error?: string }
-            | null;
-
-          if (res.ok && payload?.ok) {
-            setSentToChat(true);
-            setBanner({
-              kind: 'success',
-              text: 'PNG file sent to your Telegram chat!',
-            });
-            return;
-          }
-        } catch {
-          // Backend send failed or unreachable, seamlessly fall through to client-side share
+          return;
         }
+
+        console.warn('Telegram bot dispatch error:', delivery.error);
+        setBanner({
+          kind: 'info',
+          text: delivery.error || 'Opening image preview to save or share...',
+        });
       }
 
-      // 2. Native Mobile / Web Share API (Works directly from GitHub Pages in Telegram Mini App)
-      // Opens native share sheet where user can select Telegram -> send high-res PNG into chat
+      // 2. Fallback: Native Mobile Web Share API
       if (
+        isMobile &&
         typeof navigator !== 'undefined' &&
         typeof navigator.share === 'function' &&
         typeof File !== 'undefined'
@@ -562,48 +546,24 @@ export default function App() {
           }
         } catch (shareErr) {
           if (shareErr instanceof Error && shareErr.name === 'AbortError') {
-            return; // User canceled share sheet
+            return;
           }
-          console.warn('Native share failed, falling back:', shareErr);
         }
       }
 
-      // 3. Fallback: Copy PNG to clipboard if supported
-      let copied = false;
-      if (
-        typeof navigator !== 'undefined' &&
-        navigator.clipboard &&
-        typeof ClipboardItem !== 'undefined'
-      ) {
-        try {
-          await navigator.clipboard.write([
-            new ClipboardItem({ 'image/png': exportBlob }),
-          ]);
-          copied = true;
-        } catch {
-          // Clipboard write not permitted in some webview contexts
-        }
-      }
-
-      // 4. In Telegram or on mobile: open in-app save modal with helpful instruction
-      if (isMobile || isInsideTelegramContext(tg)) {
-        if (saveModalUrl) {
-          URL.revokeObjectURL(saveModalUrl);
+      // 3. Fallback: Inside Telegram or on mobile -> Open in-app save modal
+      if (isMobile || isInsideTelegram) {
+        if (saveModalUrlRef.current) {
+          URL.revokeObjectURL(saveModalUrlRef.current);
         }
         const previewUrl = URL.createObjectURL(exportBlob);
         setSaveModalUrl(previewUrl);
         setSaveModalBlob(exportBlob);
         setSaveModalOpen(true);
-        setBanner({
-          kind: 'info',
-          text: copied
-            ? 'PNG copied to clipboard! Paste or save to share in chat.'
-            : 'Long-press the image to save and send to your Telegram chat.',
-        });
         return;
       }
 
-      // 5. Desktop fallback: trigger download
+      // 4. Desktop fallback: trigger file download
       const downloadUrl = URL.createObjectURL(exportBlob);
       const link = document.createElement('a');
       link.href = downloadUrl;
@@ -615,9 +575,7 @@ export default function App() {
 
       setBanner({
         kind: 'success',
-        text: copied
-          ? 'PNG downloaded and copied to clipboard! Paste directly into your Telegram chat.'
-          : 'PNG downloaded! You can attach it in your Telegram chat.',
+        text: 'PNG downloaded successfully!',
       });
     } catch (err) {
       console.warn('Send to chat error, opening fallback save modal:', err);
@@ -963,40 +921,54 @@ export default function App() {
                 </dl>
 
                 <div className="pt-4 border-t border-stone-200/80 space-y-2.5">
-                  <button
-                    type="button"
-                    disabled={!hasResult || isSendingToChat}
-                    onClick={handleSendToChat}
-                    className="w-full min-h-[48px] px-4 py-3 rounded-xl bg-[#15803D] hover:bg-[#166534] text-white text-sm font-bold inline-flex items-center justify-center gap-2 whitespace-nowrap transition-colors active:scale-[0.99] disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
-                  >
-                    {isSendingToChat ? (
-                      <>
-                        <Loader2 className="w-4 h-4 animate-spin shrink-0" aria-hidden="true" />
-                        Sending...
-                      </>
-                    ) : sentToChat ? (
-                      <>
-                        <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
-                        Sent to Chat
-                      </>
-                    ) : (
-                      <>
-                        <Send className="w-4 h-4 shrink-0" aria-hidden="true" />
-                        Send PNG to Chat
-                      </>
-                    )}
-                  </button>
-
-                  <div className="grid grid-cols-2 gap-2.5">
+                  {isInsideTelegram ? (
+                    <button
+                      type="button"
+                      disabled={!hasResult || isSendingToChat}
+                      onClick={handleSendToChat}
+                      className="w-full min-h-[48px] px-4 py-3 rounded-xl bg-[#15803D] hover:bg-[#166534] text-white text-sm font-bold inline-flex items-center justify-center gap-2 whitespace-nowrap transition-colors active:scale-[0.99] disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+                    >
+                      {isSendingToChat ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin shrink-0" aria-hidden="true" />
+                          Sending to Chat...
+                        </>
+                      ) : sentToChat ? (
+                        <>
+                          <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                          Sent to Chat! Send Again
+                        </>
+                      ) : (
+                        <>
+                          <Send className="w-4 h-4 shrink-0" aria-hidden="true" />
+                          Send PNG to Chat
+                        </>
+                      )}
+                    </button>
+                  ) : (
                     <button
                       type="button"
                       disabled={!hasResult}
                       onClick={handleDownloadPng}
-                      className="min-h-[44px] px-3 py-2 rounded-xl bg-stone-950 hover:bg-stone-800 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+                      className="w-full min-h-[48px] px-4 py-3 rounded-xl bg-stone-950 hover:bg-stone-800 text-white text-sm font-bold inline-flex items-center justify-center gap-2 whitespace-nowrap transition-colors active:scale-[0.99] disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
                     >
-                      <Download className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                      Download
+                      <Download className="w-4 h-4 shrink-0" aria-hidden="true" />
+                      Download PNG
                     </button>
+                  )}
+
+                  <div className={`grid ${isInsideTelegram ? 'grid-cols-2' : 'grid-cols-1'} gap-2.5`}>
+                    {isInsideTelegram && (
+                      <button
+                        type="button"
+                        disabled={!hasResult}
+                        onClick={handleDownloadPng}
+                        className="min-h-[44px] px-3 py-2 rounded-xl bg-stone-950 hover:bg-stone-800 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+                      >
+                        <Download className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                        Download
+                      </button>
+                    )}
 
                     <button
                       type="button"
@@ -1022,29 +994,60 @@ export default function App() {
       {hasResult && (
         <div className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-stone-200 px-4 pt-2.5 pb-safe">
           <div className="flex items-center gap-2.5 max-w-md mx-auto">
-            <button
-              type="button"
-              disabled={isSendingToChat}
-              onClick={handleSendToChat}
-              className="flex-1 min-h-[48px] px-4 py-2.5 rounded-xl bg-[#15803D] hover:bg-[#166534] text-white text-sm font-bold inline-flex items-center justify-center gap-2 whitespace-nowrap active:scale-[0.98] transition-transform disabled:opacity-60 cursor-pointer"
-            >
-              {isSendingToChat ? (
-                <Loader2 className="w-4 h-4 animate-spin shrink-0" aria-hidden="true" />
-              ) : sentToChat ? (
-                <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
-              ) : (
-                <Send className="w-4 h-4 shrink-0" aria-hidden="true" />
-              )}
-              <span>{sentToChat ? 'Sent to Chat' : 'Send PNG to Chat'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={handleDownloadPng}
-              aria-label="Download PNG"
-              className="min-h-[48px] min-w-[48px] px-3 rounded-xl bg-stone-950 text-white inline-flex items-center justify-center active:scale-[0.98] transition-transform cursor-pointer"
-            >
-              <Download className="w-5 h-5" aria-hidden="true" />
-            </button>
+            {isInsideTelegram ? (
+              <>
+                <button
+                  type="button"
+                  disabled={isSendingToChat}
+                  onClick={handleSendToChat}
+                  className="flex-1 min-h-[48px] px-4 py-2.5 rounded-xl bg-[#15803D] hover:bg-[#166534] text-white text-sm font-bold inline-flex items-center justify-center gap-2 whitespace-nowrap active:scale-[0.98] transition-transform disabled:opacity-60 cursor-pointer"
+                >
+                  {isSendingToChat ? (
+                    <Loader2 className="w-4 h-4 animate-spin shrink-0" aria-hidden="true" />
+                  ) : sentToChat ? (
+                    <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  ) : (
+                    <Send className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  )}
+                  <span>{sentToChat ? 'Sent to Chat' : 'Send PNG to Chat'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDownloadPng}
+                  aria-label="Download PNG"
+                  className="min-h-[48px] min-w-[48px] px-3 rounded-xl bg-stone-950 text-white inline-flex items-center justify-center active:scale-[0.98] transition-transform cursor-pointer"
+                >
+                  <Download className="w-5 h-5" aria-hidden="true" />
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={handleDownloadPng}
+                  className="flex-1 min-h-[48px] px-4 py-2.5 rounded-xl bg-stone-950 hover:bg-stone-800 text-white text-sm font-bold inline-flex items-center justify-center gap-2 whitespace-nowrap active:scale-[0.98] transition-transform cursor-pointer"
+                >
+                  <Download className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>Download PNG</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (cutoutBlob) {
+                      if (saveModalUrlRef.current) URL.revokeObjectURL(saveModalUrlRef.current);
+                      const url = URL.createObjectURL(cutoutBlob);
+                      setSaveModalUrl(url);
+                      setSaveModalBlob(cutoutBlob);
+                      setSaveModalOpen(true);
+                    }
+                  }}
+                  aria-label="Save or Share"
+                  className="min-h-[48px] min-w-[48px] px-3 rounded-xl bg-stone-100 hover:bg-stone-200 text-stone-900 inline-flex items-center justify-center active:scale-[0.98] transition-transform cursor-pointer"
+                >
+                  <Share2 className="w-5 h-5" aria-hidden="true" />
+                </button>
+              </>
+            )}
           </div>
         </div>
       )}

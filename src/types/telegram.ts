@@ -22,6 +22,18 @@ export interface TelegramWebApp {
   colorScheme?: 'light' | 'dark';
   platform?: string;
   version?: string;
+  HapticFeedback?: {
+    impactOccurred?: (style: 'light' | 'medium' | 'heavy' | 'rigid' | 'soft') => void;
+    notificationOccurred?: (type: 'error' | 'success' | 'warning') => void;
+    selectionChanged?: () => void;
+  };
+}
+
+export interface SendFileResult {
+  ok: boolean;
+  messageId?: number;
+  fileName?: string;
+  error?: string;
 }
 
 declare global {
@@ -128,4 +140,12 @@ export function getTelegramWebApp(): TelegramWebApp | null {
 export function isInsideTelegramContext(tg: TelegramWebApp | null): boolean {
   if (!tg) return false;
   return Boolean(tg.initData && tg.initData.length > 0) || Boolean(tg.initDataUnsafe?.user?.id);
+}
+
+export function getTelegramInitData(tg: TelegramWebApp | null = getTelegramWebApp()): string {
+  return tg?.initData ?? '';
+}
+
+export function getTelegramUserId(tg: TelegramWebApp | null = getTelegramWebApp()): number | null {
+  return tg?.initDataUnsafe?.user?.id ?? null;
 }
