@@ -15,10 +15,8 @@ import { SaveImageModal } from './components/SaveImageModal';
 import { SiteFooter } from './components/SiteFooter';
 import {
   AD_CONTACT,
-  CLOUDFLARE_WORKER_URL,
   getApiBaseUrl,
   PROMO_BANNERS,
-  SEND_TO_CHAT_ENDPOINT,
   SITE_BRAND_NAME,
 } from './data/siteConfig';
 import {
@@ -369,35 +367,7 @@ export default function App() {
         }
       }
 
-      // Level 2: Telegram Native downloadFile (if backend is active)
-      if (tg && typeof tg.downloadFile === 'function' && isInsideTelegramContext(tg)) {
-        try {
-          const form = new FormData();
-          form.append('document', exportBlob, fileName);
-          const base = (SEND_TO_CHAT_ENDPOINT.trim() || CLOUDFLARE_WORKER_URL).replace(/\/+$/, '');
-          const endpoint = `${base}/api/prepare-download`;
-          const res = await fetch(endpoint, {
-            method: 'POST',
-            body: form,
-          });
-          const data = (await res.json().catch(() => null)) as
-            | { ok?: boolean; downloadUrl?: string; error?: string }
-            | null;
-
-          if (res.ok && data?.ok && data?.downloadUrl) {
-            tg.downloadFile({ url: data.downloadUrl, file_name: fileName });
-            setBanner({
-              kind: 'success',
-              text: 'Download started in Telegram!',
-            });
-            return;
-          }
-        } catch {
-          // Fall through to in-app save modal
-        }
-      }
-
-      // Level 3: Inside Telegram or on Mobile - Open In-App Save Modal (Tap & Hold to Save)
+      // Level 2: Inside Telegram or on Mobile - Open In-App Save Modal (Tap & Hold to Save)
       // Guarantees 100% of users can save the transparent PNG to Photos/Gallery on any phone!
       if (isMobile || isInsideTelegramContext(tg)) {
         if (saveModalUrl) {
@@ -410,7 +380,7 @@ export default function App() {
         return;
       }
 
-      // Level 4: Standard Desktop Browser download via anchor element
+      // Level 3: Standard Desktop Browser download via anchor element
       const downloadUrl = URL.createObjectURL(exportBlob);
       const link = document.createElement('a');
       link.href = downloadUrl;
@@ -441,93 +411,151 @@ export default function App() {
     if (!cutoutBlob || isSendingToChat) return;
 
     const tg = getTelegramWebApp();
-    const userId = tg?.initDataUnsafe?.user?.id ?? null;
-    const initData = tg?.initData ?? '';
-
-    // Verify chat_id before attempting transmission
-    if (!userId) {
-      const errorMsg =
-        'Telegram user ID not found. Please open this Mini App from your Telegram bot chat.';
-      if (tg && typeof tg.showAlert === 'function') {
-        tg.showAlert(errorMsg);
-      }
-      setBanner({
-        kind: 'error',
-        text: errorMsg,
-      });
-      return;
-    }
+    const isMobile = isMobileDevice();
 
     setIsSendingToChat(true);
     setBanner({
       kind: 'info',
-      text: 'Sending PNG to your Telegram chat...',
+      text: 'Preparing PNG to send...',
     });
 
     try {
       const exportBlob = await exportPngWithBackdrop(cutoutBlob, backdrop);
       const fileName = 'removed-bg.png';
 
-      const formData = new FormData();
-      formData.append('document', exportBlob, fileName);
-      formData.append('chat_id', String(userId));
-      formData.append('userId', String(userId));
-      formData.append('initData', initData);
-      formData.append('brandName', SITE_BRAND_NAME);
-
+      // 1. If an active backend API is available (e.g. in local dev server or custom VITE_API_BASE_URL),
+      // attempt direct bot dispatch to user chat
+      const baseUrl = getApiBaseUrl();
       const isLocalOrPreview =
         typeof window !== 'undefined' &&
         (window.location.hostname === 'localhost' ||
           window.location.hostname === '127.0.0.1' ||
           window.location.hostname.endsWith('.run.app'));
 
-      const base = (SEND_TO_CHAT_ENDPOINT.trim() || CLOUDFLARE_WORKER_URL).replace(/\/+$/, '');
-      const targetEndpoint = isLocalOrPreview
-        ? '/api/send-to-chat'
-        : (base.endsWith('/api/send-to-chat') || base.endsWith('/send-to-chat') ? base : `${base}/api/send-to-chat`);
+      const hasBackend = Boolean(baseUrl || isLocalOrPreview);
+      const userId = tg?.initDataUnsafe?.user?.id ?? null;
+      const initData = tg?.initData ?? '';
 
-      const res = await fetch(targetEndpoint, {
-        method: 'POST',
-        body: formData,
-      });
+      if (hasBackend && userId && serverBotConfigured !== false) {
+        try {
+          const formData = new FormData();
+          formData.append('document', exportBlob, fileName);
+          formData.append('chat_id', String(userId));
+          formData.append('userId', String(userId));
+          formData.append('initData', initData);
+          formData.append('brandName', SITE_BRAND_NAME);
 
-      const payload = (await res.json().catch(() => null)) as
-        | { ok?: boolean; error?: string }
-        | null;
+          const targetEndpoint = baseUrl ? `${baseUrl}/api/send-to-chat` : '/api/send-to-chat';
+          const res = await fetch(targetEndpoint, {
+            method: 'POST',
+            body: formData,
+          });
 
-      if (!res.ok || !payload?.ok) {
-        const errorMsg =
-          payload?.error ||
-          `Failed to deliver PNG to your Telegram chat (HTTP ${res.status}). Ensure you started the bot with /start and worker is active.`;
-        if (tg && typeof tg.showAlert === 'function') {
-          tg.showAlert(errorMsg);
+          const payload = (await res.json().catch(() => null)) as
+            | { ok?: boolean; error?: string }
+            | null;
+
+          if (res.ok && payload?.ok) {
+            setSentToChat(true);
+            setBanner({
+              kind: 'success',
+              text: 'PNG file sent to your Telegram chat!',
+            });
+            return;
+          }
+        } catch {
+          // Backend send failed or unreachable, seamlessly fall through to client-side share
         }
+      }
+
+      // 2. Native Mobile / Web Share API (Works directly from GitHub Pages in Telegram Mini App)
+      // Opens native share sheet where user can select Telegram -> send high-res PNG into chat
+      if (
+        typeof navigator !== 'undefined' &&
+        typeof navigator.share === 'function' &&
+        typeof File !== 'undefined'
+      ) {
+        try {
+          const file = new File([exportBlob], fileName, { type: 'image/png' });
+          if (navigator.canShare && navigator.canShare({ files: [file] })) {
+            await navigator.share({
+              files: [file],
+              title: `${SITE_BRAND_NAME} PNG Cutout`,
+            });
+            setSentToChat(true);
+            setBanner({
+              kind: 'success',
+              text: 'PNG shared successfully!',
+            });
+            return;
+          }
+        } catch (shareErr) {
+          if (shareErr instanceof Error && shareErr.name === 'AbortError') {
+            return; // User canceled share sheet
+          }
+          console.warn('Native share failed, falling back:', shareErr);
+        }
+      }
+
+      // 3. Fallback: Copy PNG to clipboard if supported
+      let copied = false;
+      if (
+        typeof navigator !== 'undefined' &&
+        navigator.clipboard &&
+        typeof ClipboardItem !== 'undefined'
+      ) {
+        try {
+          await navigator.clipboard.write([
+            new ClipboardItem({ 'image/png': exportBlob }),
+          ]);
+          copied = true;
+        } catch {
+          // Clipboard write not permitted in some webview contexts
+        }
+      }
+
+      // 4. In Telegram or on mobile: open in-app save modal with helpful instruction
+      if (isMobile || isInsideTelegramContext(tg)) {
+        if (saveModalUrl) {
+          URL.revokeObjectURL(saveModalUrl);
+        }
+        const previewUrl = URL.createObjectURL(exportBlob);
+        setSaveModalUrl(previewUrl);
+        setSaveModalBlob(exportBlob);
+        setSaveModalOpen(true);
         setBanner({
-          kind: 'error',
-          text: errorMsg,
+          kind: 'info',
+          text: copied
+            ? 'PNG copied to clipboard! Paste or save to share in chat.'
+            : 'Long-press the image to save and send to your Telegram chat.',
         });
         return;
       }
 
-      setSentToChat(true);
+      // 5. Desktop fallback: trigger download
+      const downloadUrl = URL.createObjectURL(exportBlob);
+      const link = document.createElement('a');
+      link.href = downloadUrl;
+      link.download = fileName;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 1500);
+
       setBanner({
         kind: 'success',
-        text: 'PNG file sent to your Telegram chat!',
+        text: copied
+          ? 'PNG downloaded and copied to clipboard! Paste directly into your Telegram chat.'
+          : 'PNG downloaded! You can attach it in your Telegram chat.',
       });
     } catch (err) {
-      const rawMsg = err instanceof Error ? err.message : '';
-      const isFetchError =
-        !rawMsg || rawMsg.includes('Failed to fetch') || rawMsg.includes('NetworkError');
-      const errorMsg = isFetchError
-        ? `Cannot connect to Cloudflare Worker (${CLOUDFLARE_WORKER_URL}). Cloudflare returned 404 (error 1042). Please ensure your worker is deployed and active in Cloudflare.`
-        : (err instanceof Error ? err.message : 'Could not send PNG to Telegram chat.');
-
+      const msg = err instanceof Error ? err.message : 'Could not prepare PNG for chat.';
       if (tg && typeof tg.showAlert === 'function') {
-        tg.showAlert(errorMsg);
+        tg.showAlert(msg);
       }
       setBanner({
         kind: 'error',
-        text: errorMsg,
+        text: msg,
       });
     } finally {
       setIsSendingToChat(false);

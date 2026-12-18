@@ -21,20 +21,18 @@ export interface AdContactConfig {
 export const SITE_BRAND_NAME = 'Tveezal BG';
 
 /**
- * Deployed Cloudflare Worker URL handling Telegram bot webhooks,
- * verified @emotch channel checks, and direct PNG chat delivery.
+ * Optional backend API base URL (empty for pure GitHub Pages static hosting).
+ * Can be overridden via VITE_API_BASE_URL environment variable if a backend is deployed.
  */
-export const CLOUDFLARE_WORKER_URL = 'https://bg-remover.missradha0000.workers.dev';
-
-/**
- * Dedicated Telegram bot endpoint (HTTPS) that receives FormData
- * (initData, chat_id, userId, brandName, document) and forwards the PNG
- * to Telegram Bot API sendDocument.
- */
-export const SEND_TO_CHAT_ENDPOINT = 'https://bg-remover.missradha0000.workers.dev';
+export const API_BASE_URL: string = (
+  typeof import.meta !== 'undefined' && import.meta.env?.VITE_API_BASE_URL
+    ? String(import.meta.env.VITE_API_BASE_URL)
+    : ''
+).trim().replace(/\/+$/, '');
 
 export function getApiBaseUrl(): string {
   if (typeof window === 'undefined') return '';
+  if (API_BASE_URL) return API_BASE_URL;
   const host = window.location.hostname;
   if (
     host === 'localhost' ||
@@ -43,7 +41,8 @@ export function getApiBaseUrl(): string {
   ) {
     return '';
   }
-  return CLOUDFLARE_WORKER_URL.replace(/\/+$/, '');
+  // Pure static GitHub Pages has no backend server
+  return '';
 }
 
 /**
