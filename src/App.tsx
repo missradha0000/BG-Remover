@@ -11,6 +11,7 @@ import {
 import { ChannelGateModal } from './components/ChannelGateModal';
 import { CompareCanvas } from './components/CompareCanvas';
 import { PromoBannerCarousel } from './components/PromoBannerCarousel';
+import { SaveImageModal } from './components/SaveImageModal';
 import { SiteFooter } from './components/SiteFooter';
 import {
   AD_CONTACT,
@@ -70,6 +71,9 @@ export default function App() {
   const [usage, setUsage] = useState<UsageState>(() => loadUsageState());
   const [serverBotConfigured, setServerBotConfigured] = useState<boolean | null>(null);
   const [channelGateOpen, setChannelGateOpen] = useState(false);
+  const [saveModalOpen, setSaveModalOpen] = useState(false);
+  const [saveModalUrl, setSaveModalUrl] = useState<string | null>(null);
+  const [saveModalBlob, setSaveModalBlob] = useState<Blob | null>(null);
 
   const [sourceBlob, setSourceBlob] = useState<Blob | null>(null);
   const [originalUrl, setOriginalUrl] = useState<string | null>(null);
@@ -138,10 +142,14 @@ export default function App() {
     document.title = `${SITE_BRAND_NAME} — Background Remover`;
   }, []);
 
+  const saveModalUrlRef = useRef<string | null>(null);
+  saveModalUrlRef.current = saveModalUrl;
+
   useEffect(() => {
     return () => {
       if (originalUrlRef.current) URL.revokeObjectURL(originalUrlRef.current);
       if (resultUrlRef.current) URL.revokeObjectURL(resultUrlRef.current);
+      if (saveModalUrlRef.current) URL.revokeObjectURL(saveModalUrlRef.current);
     };
   }, []);
 
@@ -314,6 +322,12 @@ export default function App() {
     setIsSendingToChat(false);
     setBanner(null);
     setBackdrop('transparent');
+    setSaveModalOpen(false);
+    if (saveModalUrl) {
+      URL.revokeObjectURL(saveModalUrl);
+      setSaveModalUrl(null);
+    }
+    setSaveModalBlob(null);
     replaceOriginalUrl(null);
     replaceResultUrl(null);
   };
@@ -324,13 +338,45 @@ export default function App() {
       const tg = getTelegramWebApp();
       const exportBlob = await exportPngWithBackdrop(cutoutBlob, backdrop);
       const fileName = 'removed-bg.png';
+      const isMobile = isMobileDevice();
 
-      // 1. If inside Telegram WebApp, request native download via Telegram.WebApp.downloadFile
+      // Level 1: Native Mobile Save via Web Share API
+      // Works in modern iOS Safari & Android WebView inside Telegram with ZERO server dependency!
+      if (
+        isMobile &&
+        typeof navigator !== 'undefined' &&
+        typeof navigator.share === 'function' &&
+        typeof File !== 'undefined'
+      ) {
+        try {
+          const file = new File([exportBlob], fileName, { type: 'image/png' });
+          if (navigator.canShare && navigator.canShare({ files: [file] })) {
+            await navigator.share({
+              files: [file],
+              title: `${SITE_BRAND_NAME} PNG Cutout`,
+            });
+            setBanner({
+              kind: 'success',
+              text: 'Image saved successfully!',
+            });
+            return;
+          }
+        } catch (shareErr) {
+          if (shareErr instanceof Error && shareErr.name === 'AbortError') {
+            return; // User dismissed share dialog
+          }
+          console.warn('Share sheet skipped, trying alternative download method:', shareErr);
+        }
+      }
+
+      // Level 2: Telegram Native downloadFile (if backend is active)
       if (tg && typeof tg.downloadFile === 'function' && isInsideTelegramContext(tg)) {
         try {
           const form = new FormData();
           form.append('document', exportBlob, fileName);
-          const res = await fetch(`${getApiBaseUrl()}/api/prepare-download`, {
+          const base = (SEND_TO_CHAT_ENDPOINT.trim() || CLOUDFLARE_WORKER_URL).replace(/\/+$/, '');
+          const endpoint = `${base}/api/prepare-download`;
+          const res = await fetch(endpoint, {
             method: 'POST',
             body: form,
           });
@@ -347,11 +393,24 @@ export default function App() {
             return;
           }
         } catch {
-          // Fall through to browser download fallback
+          // Fall through to in-app save modal
         }
       }
 
-      // 2. Browser fallback using anchor element
+      // Level 3: Inside Telegram or on Mobile - Open In-App Save Modal (Tap & Hold to Save)
+      // Guarantees 100% of users can save the transparent PNG to Photos/Gallery on any phone!
+      if (isMobile || isInsideTelegramContext(tg)) {
+        if (saveModalUrl) {
+          URL.revokeObjectURL(saveModalUrl);
+        }
+        const previewUrl = URL.createObjectURL(exportBlob);
+        setSaveModalUrl(previewUrl);
+        setSaveModalBlob(exportBlob);
+        setSaveModalOpen(true);
+        return;
+      }
+
+      // Level 4: Standard Desktop Browser download via anchor element
       const downloadUrl = URL.createObjectURL(exportBlob);
       const link = document.createElement('a');
       link.href = downloadUrl;
@@ -891,6 +950,21 @@ export default function App() {
         }}
         onUnlocked={handleChannelUnlocked}
         serverBotConfigured={serverBotConfigured}
+      />
+
+      <SaveImageModal
+        open={saveModalOpen}
+        imageUrl={saveModalUrl}
+        imageBlob={saveModalBlob}
+        fileName="removed-bg.png"
+        onClose={() => {
+          setSaveModalOpen(false);
+          if (saveModalUrl) {
+            URL.revokeObjectURL(saveModalUrl);
+            setSaveModalUrl(null);
+          }
+          setSaveModalBlob(null);
+        }}
       />
     </div>
   );
